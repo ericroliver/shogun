@@ -23,7 +23,7 @@ import { runScript } from './scripter.js';
 import { RunLogger } from './logger.js';
 import {
   printCollectionHeader, printTestStart, printTestResult, printSummary,
-  printSqlTestDetails,
+  printSqlTestDetails, printRunHeader,
 } from './reporter.js';
 import { SqlDriverRegistry } from './sql-driver.js';
 import type { SqlExecResult, SqlDriver } from './sql-driver.js';
@@ -82,6 +82,12 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
     throw new Error(`BASE_URL is not set in ${envName}.env`);
   }
 
+  // Echo the resolved BASE_URL once at run start (pretty format only —
+  // json/tap consumers get it via RunSummary.baseUrl instead).
+  if (opts.format !== 'json' && opts.format !== 'tap') {
+    printRunHeader(envName, baseUrl);
+  }
+
   const scriptsDir = join(cwd, config.paths?.scripts ?? 'scripts');
   const testsDir = join(cwd, config.paths?.tests ?? 'tests');
   const collectionsDir = join(testsDir, 'collections');
@@ -125,7 +131,7 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
     if (result.sqlExecSummary) {
       printSqlTestDetails(result);
     }
-    const summary = logger.finalize({ env: envName, startedAt });
+    const summary = logger.finalize({ env: envName, baseUrl, startedAt });
     printSummary(summary);
     return summary;
   }
@@ -287,6 +293,7 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
 
   const summary = logger.finalize({
     env: envName,
+    baseUrl,
     collection: opts.collection,
     suite: opts.suite,
     startedAt,
@@ -1508,11 +1515,14 @@ async function runSingleFile(
  * the cross-collection references for tests that failed in this run.
  *
  * Called on every run. A run with failures rewrites the order list with the
- * failing tests; a clean run writes an empty order list so stale failures
- * don't linger and mislead agents/humans into re-investigating tests that
- * now pass.
+ * failing tests; a clean run writes an explicit empty list (`order: []`) so
+ * stale failures don't linger and mislead agents/humans into re-investigating
+ * tests that now pass — and so the file remains schema-valid for lint
+ * (a bare `order:` key parses as null, which the collection schema rejects).
+ *
+ * Exported for unit testing.
  */
-function updateFailuresCollection(
+export function updateFailuresCollection(
   results: import('./types.js').TestResult[],
   config: import('./types.js').ShogunConfig,
   cwd: string,
@@ -1533,7 +1543,13 @@ function updateFailuresCollection(
     .filter((ref, i, arr) => arr.indexOf(ref) === i);
 
   const isClean = failedRefs.length === 0;
-  const orderLines = isClean ? '  # (empty — last run was clean)' : failedRefs.map(ref => `  - ${ref}`).join('\n');
+  // Clean runs must emit `order: []` — a bare `order:` key (even with a comment
+  // under it) parses as `order: null`, which `shogun lint` rejects
+  // (CollectionDefSchema expects an array). Empty flow-style list keeps the
+  // file lint-clean while still marking the order as explicitly empty.
+  const orderYaml = isClean
+    ? 'order: []  # (empty — last run was clean)'
+    : `order:\n${failedRefs.map(ref => `  - ${ref}`).join('\n')}`;
   const timestamp = new Date().toISOString();
 
   const yaml = `# _failures_/_collection.yaml
@@ -1571,8 +1587,7 @@ description: >
   Automatically populated with the tests that failed in the most recent run.
   Re-run with \`shogun run --collection _failures_\` to replay only failures.
 
-order:
-${orderLines}
+${orderYaml}
 
 tags:
   - failures

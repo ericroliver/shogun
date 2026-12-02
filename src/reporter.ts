@@ -371,6 +371,17 @@ export function printCollectionHeader(name: string): void {
   console.log(`\n${c.bold}${c.cyan}◆ ${name}${c.reset}`);
 }
 
+/**
+ * One-line banner printed at the start of a run. Echoes the resolved env
+ * name and BASE_URL so it's always visible which server the run is hitting —
+ * invaluable when multiple env files (local / QA / QA-2) are in play.
+ * Machine formats (json/tap) skip it to keep stdout parseable; those
+ * consumers get the same information via RunSummary.baseUrl.
+ */
+export function printRunHeader(envName: string, baseUrl: string): void {
+  console.log(`\n${c.bold}${c.cyan}◆ shogun run${c.reset} ${c.dim}env:${c.reset} ${envName} ${c.dim}BASE_URL:${c.reset} ${baseUrl}`);
+}
+
 // ---------------------------------------------------------------------------
 // Final summary
 // ---------------------------------------------------------------------------
