@@ -390,15 +390,16 @@ export function buildUrl(req: ShogunRequest): string {
 }
 
 export function parseResponseHeaders(stdout: string): Record<string, string> {
-  // KNOWN LATENT BUG (tracked in #109): curl -D - writes CRLF-terminated
-  // header lines; split('\n') leaves a trailing \r on each line, and `.` in
-  // a JS regex does not match \r — so the header regex below never matches
-  // and real curl responses parse to {}. Fixing this (split(/\r?\n/))
-  // activates the SSE auto-parse path and changes ctx.response.body
-  // semantics for SSE consumers — deliberately NOT done in the #108 fix;
-  // coordinate with test-repo owners before activating (see #109).
+  // curl -D - writes CRLF-terminated header lines (HTTP wire format), so
+  // lines must split on optional-\r endings. split('\n') left a trailing \r
+  // on each header line, and `.` in a JS regex never matches \r — the regex
+  // below could never match, so every real curl response parsed to {}
+  // (#109; the SSE auto-parse path in executeRequest was dead-on-arrival
+  // because of it). Note this fix activates that path: for text/event-stream
+  // responses, ctx.response.body becomes parsed structured data (raw text
+  // stays on ctx.response.raw) and ctx.response.events is populated.
   const headers: Record<string, string> = {};
-  const lines = stdout.split('\n');
+  const lines = stdout.split(/\r?\n/);
   for (const line of lines) {
     const m = line.match(/^([A-Za-z0-9\-]+):\s*(.+)$/);
     if (m) headers[m[1].toLowerCase()] = m[2].trim();

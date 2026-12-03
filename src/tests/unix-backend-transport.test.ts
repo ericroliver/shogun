@@ -6,8 +6,12 @@
  *   - Transport failures (DNS failure, connection refused, timeout, TLS
  *     error) reject with CurlTransportError including exit code and stderr
  *   - exit 28 (--max-time) with a response already received resolves with
- *     the captured status + partial body (persistent SSE streams, #108);
+ *     the captured status + partial response (persistent SSE streams, #108);
  *     exit 28 with NO response (connect/silent timeout) still rejects
+ *   - parseResponseHeaders parses CRLF-terminated curl -D - output (#109) —
+ *     real curl responses yield parsed headers, which activates SSE
+ *     auto-parse: text/event-stream responses expose a parsed structured
+ *     body + events array (raw text stays on ctx.response.raw)
  *   - HTTP 4xx/5xx responses remain *valid responses* (no throw)
  *   - Authorization auto-injection detects existing headers case-insensitively
  *     and honors explicit empty values as opt-out
@@ -21,7 +25,7 @@ import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
 import * as net from 'node:net';
-import { executeRequest, CurlTransportError } from '../backends/unix-backend.js';
+import { executeRequest, CurlTransportError, parseResponseHeaders } from '../backends/unix-backend.js';
 import type { ShogunRequest, ShogunResponse } from '../types.js';
 
 // ---------------------------------------------------------------------------
@@ -188,23 +192,45 @@ describe('executeRequest() — transport failures', () => {
 
 describe('executeRequest() — exit 28 with received response', () => {
 
-  test('persistent SSE stream killed by max-time resolves with status + partial body', async () => {
+  test('persistent SSE stream killed by max-time resolves with status + captured response', async () => {
     const port = await startPersistentSseServer();
     const response = await executeRequest(
       makeRequest(`http://127.0.0.1:${port}/stream`, { Accept: 'text/event-stream' }),
       {},
       { timeout: 1 },
     );
-    // The restored 0.5.19-era contract: status captured from the sentinel,
-    // partial body captured verbatim from the body file. Headers/events
-    // stay as they were before #108 (see the latent parseResponseHeaders
-    // bug tracked in #109) — this fix must not change body semantics.
+    // #108 contract: status captured from the sentinel, partial body
+    // captured verbatim from the body file. Since #109 (CRLF header fix)
+    // activates SSE auto-parse, the verbatim text lives on .raw and body
+    // is the parsed structured data instead.
     assert.equal(response.status, 200);
     assert.ok(
-      typeof response.body === 'string' && response.body.includes('event: connected'),
-      `partial SSE body must be captured verbatim, got: ${JSON.stringify(response.body).slice(0, 200)}`,
+      typeof response.raw === 'string' && response.raw.includes('event: connected'),
+      `partial SSE body must be captured verbatim on .raw, got: ${JSON.stringify(response.raw).slice(0, 200)}`,
     );
-    assert.equal(response.raw, response.body);
+    // #109 contract: real curl CRLF headers now parse, so content-type
+    // reaches the SSE auto-parse path — body/events are structured.
+    assert.match(response.headers['content-type'] ?? '', /text\/event-stream/);
+    assert.notEqual(response.body, response.raw);
+    assert.deepEqual(response.body, { ok: true });
+  });
+
+  test('captured exit-28 response exposes SSE events via auto-parse', async () => {
+    // #109: with CRLF headers parsing, the text/event-stream content-type
+    // reaches the auto-parse path — the captured partial stream is parsed
+    // into a structured events array (available as ctx.response.events).
+    const port = await startPersistentSseServer();
+    const response = await executeRequest(
+      makeRequest(`http://127.0.0.1:${port}/stream`, { Accept: 'text/event-stream' }),
+      {},
+      { timeout: 1 },
+    );
+    assert.equal(response.status, 200);
+    assert.ok(Array.isArray(response.events), 'SSE events should be auto-parsed from the partial body');
+    assert.ok(
+      (response.events as Array<{ event?: string }>).some((e) => e.event === 'connected'),
+      'the "connected" event must be present in the captured events',
+    );
   });
 
   test('exit 28 with NO response (silent server) still rejects with CurlTransportError', async () => {
@@ -224,10 +250,30 @@ describe('executeRequest() — exit 28 with received response', () => {
   });
 });
 
-// NOTE: parseResponseHeaders has a latent CRLF bug (real curl -D - output
-// parses to {}) — discovered during #108 triage. Fixing it activates the SSE
-// auto-parse path and changes ctx.response.body semantics for SSE consumers,
-// so it is deliberately deferred; tracked as a separate task (#109).
+// ---------------------------------------------------------------------------
+// parseResponseHeaders — CRLF handling (#109)
+// ---------------------------------------------------------------------------
+
+describe('parseResponseHeaders() — CRLF header parsing', () => {
+
+  test('parses CRLF-terminated headers from curl -D - output', () => {
+    // curl -D - emits HTTP wire format: CRLF line endings. split('\n') left
+    // a trailing \r on each header line that the regex could never match
+    // (`.` does not match \r), so real curl responses parsed to {} (#109).
+    const stdout = 'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Custom: a\r\n\r\n\n__SHOGUN_STATUS__200__SHOGUN_TIME__1.0';
+    const headers = parseResponseHeaders(stdout);
+    assert.equal(headers['content-type'], 'text/event-stream');
+    assert.equal(headers['x-custom'], 'a');
+    assert.equal(headers['http/1.1'], undefined);
+    assert.equal(Object.keys(headers).length, 2);
+  });
+
+  test('still parses LF-only header output (non-curl callers)', () => {
+    const stdout = 'HTTP/1.1 200 OK\nContent-Type: application/json\n\n__SHOGUN_STATUS__200__SHOGUN_TIME__0.1';
+    const headers = parseResponseHeaders(stdout);
+    assert.equal(headers['content-type'], 'application/json');
+  });
+});
 
 // ---------------------------------------------------------------------------
 // HTTP error responses are valid responses, not transport failures (#31)
