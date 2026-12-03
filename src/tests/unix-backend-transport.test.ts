@@ -5,6 +5,9 @@
  *
  *   - Transport failures (DNS failure, connection refused, timeout, TLS
  *     error) reject with CurlTransportError including exit code and stderr
+ *   - exit 28 (--max-time) with a response already received resolves with
+ *     the captured status + partial body (persistent SSE streams, #108);
+ *     exit 28 with NO response (connect/silent timeout) still rejects
  *   - HTTP 4xx/5xx responses remain *valid responses* (no throw)
  *   - Authorization auto-injection detects existing headers case-insensitively
  *     and honors explicit empty values as opt-out
@@ -50,6 +53,24 @@ function startSilentServer(): Promise<number> {
   return new Promise((resolve) => {
     const server = trackServer(http.createServer(() => {
       // Intentionally never respond — forces curl --max-time timeout
+    }));
+    server.listen(0, '127.0.0.1', () => {
+      resolve((server.address() as net.AddressInfo).port);
+    });
+  });
+}
+
+/**
+ * Loopback SSE server: sends 200 + text/event-stream headers plus one event,
+ * then holds the stream open forever (persistent stream). curl is killed by
+ * --max-time mid-stream — exit 28 AFTER a response was received.
+ */
+function startPersistentSseServer(): Promise<number> {
+  return new Promise((resolve) => {
+    const server = trackServer(http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('event: connected\ndata: {"ok":true}\n\n');
+      // Intentionally never end — the stream stays open until max-time kills curl
     }));
     server.listen(0, '127.0.0.1', () => {
       resolve((server.address() as net.AddressInfo).port);
@@ -160,6 +181,53 @@ describe('executeRequest() — transport failures', () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// exit 28 (max-time) with a received response — partial capture (#108)
+// ---------------------------------------------------------------------------
+
+describe('executeRequest() — exit 28 with received response', () => {
+
+  test('persistent SSE stream killed by max-time resolves with status + partial body', async () => {
+    const port = await startPersistentSseServer();
+    const response = await executeRequest(
+      makeRequest(`http://127.0.0.1:${port}/stream`, { Accept: 'text/event-stream' }),
+      {},
+      { timeout: 1 },
+    );
+    // The restored 0.5.19-era contract: status captured from the sentinel,
+    // partial body captured verbatim from the body file. Headers/events
+    // stay as they were before #108 (see the latent parseResponseHeaders
+    // bug tracked in #109) — this fix must not change body semantics.
+    assert.equal(response.status, 200);
+    assert.ok(
+      typeof response.body === 'string' && response.body.includes('event: connected'),
+      `partial SSE body must be captured verbatim, got: ${JSON.stringify(response.body).slice(0, 200)}`,
+    );
+    assert.equal(response.raw, response.body);
+  });
+
+  test('exit 28 with NO response (silent server) still rejects with CurlTransportError', async () => {
+    // Companion to the exit-28 timeout test above: this pins the boundary of
+    // the #108 fix — only timeouts that already received a response are
+    // captured; a connect/silent timeout (sentinel status 000) stays a
+    // genuine transport failure.
+    const port = await startSilentServer();
+    await assert.rejects(
+      executeRequest(makeRequest(`http://127.0.0.1:${port}/`), {}, { timeout: 1 }),
+      (err: unknown) => {
+        assert.ok(err instanceof CurlTransportError, `expected CurlTransportError, got: ${err}`);
+        assert.equal(err.exitCode, 28);
+        return true;
+      },
+    );
+  });
+});
+
+// NOTE: parseResponseHeaders has a latent CRLF bug (real curl -D - output
+// parses to {}) — discovered during #108 triage. Fixing it activates the SSE
+// auto-parse path and changes ctx.response.body semantics for SSE consumers,
+// so it is deliberately deferred; tracked as a separate task (#109).
 
 // ---------------------------------------------------------------------------
 // HTTP error responses are valid responses, not transport failures (#31)
