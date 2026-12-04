@@ -10,7 +10,7 @@
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { printTestResult, printReport, printSummary } from '../reporter.js';
+import { printTestResult, printReport, printSummary, printRunHeader } from '../reporter.js';
 import type { RunSummary, TestResult, AssertionResults } from '../types.js';
 
 // ---------------------------------------------------------------------------
@@ -247,4 +247,29 @@ describe('printSummary()', () => {
     assert.ok(output.includes('20260608_143000'));
     assert.ok(output.includes('staging'));
   });
+});
+
+// ===========================================================================
+// printRunHeader
+// ===========================================================================
+
+describe('printRunHeader()', () => {
+
+  test('echoes env name and resolved BASE_URL', () => {
+    const output = captureStdout(() => {
+      printRunHeader('local', 'http://localhost:7331');
+    });
+    assert.ok(output.includes('shogun run'));
+    assert.ok(output.includes('env: local'));
+    assert.ok(output.includes('BASE_URL: http://localhost:7331'));
+  });
+
+  test('echoes QA env names distinctly from local', () => {
+    const output = captureStdout(() => {
+      printRunHeader('QA-2', 'https://qa2.internal.example.com');
+    });
+    assert.ok(output.includes('env: QA-2'));
+    assert.ok(output.includes('BASE_URL: https://qa2.internal.example.com'));
+  });
+
 });

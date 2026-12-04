@@ -408,7 +408,12 @@ export function loadTestFile(filePath: string, env: EnvVars): TestDefinition {
 const CollectionDefSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
-  order: z.array(z.string()).optional(),
+  // `.nullable()` + normalization below: a bare `order:` key (no entries) parses
+  // as YAML null. Pre-0.5.20 shogun wrote such files into _failures_ after
+  // clean runs, and hand-edited collections can contain stray empty keys —
+  // lint must not reject shogun's own output, so null is accepted and then
+  // treated as "absent" (directory-scan fallback).
+  order: z.array(z.string()).optional().nullable(),
   tags: z.array(z.string()).optional(),
   setup_fixtures: z.array(z.string()).optional(),
   setup: z.string().optional(),
@@ -507,6 +512,11 @@ export function loadCollection(
       throw new Error(`Invalid _collection.yaml in ${collectionName}:\n${formatZodError(result.error)}`);
     }
     definition = result.data as CollectionDefinition;
+    // Bare `order:` key (YAML null) → treat as absent. Legacy _failures_ files
+    // written before 0.5.20 (clean runs) contain `order: null`; the _failures_
+    // directory holds no loose test YAML anyway, so the directory-scan fallback
+    // resolves to the same empty test list the writer intended.
+    if (definition.order === null) definition.order = undefined;
   }
 
   // Discover test files local to this collection

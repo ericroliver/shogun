@@ -535,6 +535,8 @@ export interface TestResult {
 export interface RunSummary {
   runId: string;
   env: string;
+  /** Resolved BASE_URL for this run (from the env file or process env) */
+  baseUrl?: string;
   collection?: string | string[];
   suite?: string;
   startedAt: string;

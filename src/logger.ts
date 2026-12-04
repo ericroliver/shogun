@@ -57,6 +57,7 @@ export class RunLogger {
   /** Write run.json and run.txt for this run. */
   finalize(opts: {
     env: string;
+    baseUrl?: string;
     collection?: string | string[];
     suite?: string;
     startedAt?: string;
@@ -72,6 +73,7 @@ export class RunLogger {
     const summary: RunSummary = {
       runId: this.runId,
       env: opts.env,
+      baseUrl: opts.baseUrl,
       collection: opts.collection,
       suite: opts.suite,
       startedAt,
@@ -139,7 +141,7 @@ function buildRunTxt(summary: RunSummary, collectionNames: string[], runDir: str
 
   // Header line
   const durationSec = (summary.durationMs / 1000).toFixed(2);
-  lines.push(`Run: ${summary.runId}  env: ${summary.env}  ${durationSec}s`);
+  lines.push(`Run: ${summary.runId}  env: ${summary.env}  BASE_URL: ${summary.baseUrl ?? '(unset)'}  ${durationSec}s`);
   lines.push('');
 
   // One line per test; failures get a second indented reason line
