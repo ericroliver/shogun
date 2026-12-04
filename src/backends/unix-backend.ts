@@ -60,6 +60,11 @@ class CommandExitError extends Error {
     readonly exitCode: number | null,
     readonly signal: NodeJS.Signals | null,
     readonly stderr: string,
+    // stdout is needed by callers that recover partial results on failure:
+    // for curl, response headers + the -w sentinel live on stdout, so an
+    // exit-28 (max-time) kill that already received a response can still be
+    // parsed (see executeRequest).
+    readonly stdout: string,
   ) {
     const reason = signal ? `killed by signal ${signal}` : `exit code ${exitCode}`;
     const detail = stderr.trim();
@@ -289,18 +294,44 @@ export async function executeRequest(
     try {
       ({ stdout, stderr } = await spawnPromise('curl', curlArgs));
     } catch (err) {
-      // Transport failure: curl could not complete the HTTP exchange (DNS
-      // failure, TLS error, connection refused, timeout, ...). HTTP 4xx/5xx
-      // responses never land here — they are valid responses (curl exits 0
-      // without -f). Surface a structured error with sanitized stderr.
       if (err instanceof CommandExitError) {
-        throw new CurlTransportError({
-          exitCode: err.exitCode,
-          signal: err.signal,
-          stderr: err.stderr,
-        });
+        // curl exit 28 (--max-time reached) with a response already received:
+        // the HTTP exchange DID happen — status/headers arrived on stdout and
+        // the partial body was written to the body file before curl was
+        // killed. Persistent SSE streams never close on their own, so tests
+        // pin status + partial body against them; capture what curl received
+        // instead of discarding it. (Regression: making every nonzero exit a
+        // transport failure silently dropped this captured response — the
+        // pre-rework backend resolved and parsed it; see #108.)
+        // A timeout with NO response (connect timeout, silent server —
+        // sentinel status 000, or no sentinel at all) is still a genuine
+        // transport failure and keeps rejecting below.
+        const sentinel = err.stdout.match(/__SHOGUN_STATUS__(\d+)__SHOGUN_TIME__/);
+        const timedOutWithResponse =
+          err.exitCode === 28 && sentinel !== null && parseInt(sentinel[1], 10) > 0;
+        if (!timedOutWithResponse) {
+          // Transport failure: curl could not complete the HTTP exchange (DNS
+          // failure, TLS error, connection refused, no-response timeout, ...).
+          // HTTP 4xx/5xx responses never land here — they are valid responses
+          // (curl exits 0 without -f). Surface a structured error with
+          // sanitized stderr.
+          throw new CurlTransportError({
+            exitCode: err.exitCode,
+            signal: err.signal,
+            stderr: err.stderr,
+          });
+        }
+        stdout = err.stdout;
+        stderr = err.stderr;
+        if (process.env.SHOGUN_DEBUG) {
+          process.stderr.write(
+            `[unix-backend] exit-28 capture: recovered partial response (${err.stdout.length} stdout bytes)\n`
+          );
+        }
+        // fall through: parse and return the captured (partial) response
+      } else {
+        throw err; // spawn errors (ENOENT, etc.) propagate as-is
       }
-      throw err; // spawn errors (ENOENT, etc.) propagate as-is
     }
     const duration = Date.now() - startTime;
 
@@ -359,8 +390,16 @@ export function buildUrl(req: ShogunRequest): string {
 }
 
 export function parseResponseHeaders(stdout: string): Record<string, string> {
+  // curl -D - writes CRLF-terminated header lines (HTTP wire format), so
+  // lines must split on optional-\r endings. split('\n') left a trailing \r
+  // on each header line, and `.` in a JS regex never matches \r — the regex
+  // below could never match, so every real curl response parsed to {}
+  // (#109; the SSE auto-parse path in executeRequest was dead-on-arrival
+  // because of it). Note this fix activates that path: for text/event-stream
+  // responses, ctx.response.body becomes parsed structured data (raw text
+  // stays on ctx.response.raw) and ctx.response.events is populated.
   const headers: Record<string, string> = {};
-  const lines = stdout.split('\n');
+  const lines = stdout.split(/\r?\n/);
   for (const line of lines) {
     const m = line.match(/^([A-Za-z0-9\-]+):\s*(.+)$/);
     if (m) headers[m[1].toLowerCase()] = m[2].trim();
@@ -384,7 +423,7 @@ function spawnPromise(cmd: string, args: string[]): Promise<{ stdout: string; st
       if (code === 0) {
         resolve({ stdout, stderr });
       } else {
-        reject(new CommandExitError(cmd, code, signal, stderr));
+        reject(new CommandExitError(cmd, code, signal, stderr, stdout));
       }
     });
   });
