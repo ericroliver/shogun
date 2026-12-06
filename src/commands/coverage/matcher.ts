@@ -3,7 +3,7 @@
  * Three-tier path matching algorithm.
  */
 
-import type { TestEntry, SpecEndpoint } from './types.js';
+import type { TestEntry, SpecEndpoint, UnregisteredRoute } from './types.js';
 
 /**
  * Match all test entries to spec endpoints.
@@ -16,6 +16,12 @@ import type { TestEntry, SpecEndpoint } from './types.js';
  * 3. Method-agnostic 405 fallback — if the test asserts 405 and the normal
  *    matching found nothing, credit it to spec endpoints at the same path
  *    that document 405, regardless of method
+ *
+ * Tests that match nothing are NOT silently dropped: collectUnregisteredRoutes()
+ * surfaces them as route-level observations ("Unregistered route" gaps) — a
+ * test hitting a route absent from the spec is real signal, but it must never
+ * be attributed to a spec endpoint it did not hit (that manufactures phantom
+ * coverage and phantom spec drift; see the TIER 3 guard below).
  */
 export function matchTests(testEntries: TestEntry[], specEndpoints: SpecEndpoint[]): void {
   for (const test of testEntries) {
@@ -200,7 +206,19 @@ export function matchTestToSpecEndpoint(
   // TIER 3 — prefix fallback for multi-segment dynamic tails
   // Find the static prefix: segments before the first __W__
   const firstWild = testSegs.indexOf('__W__');
-  const staticSegs = firstWild >= 0 ? testSegs.slice(0, firstWild) : testSegs;
+
+  // Guard: the prefix fallback exists for DYNAMIC tails — a test path like
+  // /api/vc/workspaces/{id}/extra whose wildcard swallows spec segments.
+  // A FULLY-STATIC path with no exact (TIER 1) or template (TIER 2) match is
+  // an unregistered route (e.g. GET /api/stimulus where only
+  // GET /api/stimulus/schema exists): attributing it to the spec child under
+  // the same prefix manufactures phantom coverage and phantom spec drift —
+  // a 405 observed on the unregistered route would be reported as an
+  // undocumented code of the child endpoint. Leave it unmatched instead; it
+  // surfaces via collectUnregisteredRoutes().
+  if (firstWild < 0) return undefined;
+
+  const staticSegs = testSegs.slice(0, firstWild);
   const staticPrefix = staticSegs.join('/');
 
   if (!staticPrefix) return undefined;
@@ -227,4 +245,47 @@ export function isDynamic(seg: string): boolean {
   return seg === '__placeholder__' ||
          seg.startsWith('${') ||
          (seg.includes('{') && seg.includes('}'));
+}
+
+/**
+ * Collect tests that matched no spec endpoint — they hit routes absent from
+ * the spec (unregistered method+path). These are route-level observations,
+ * NOT per-endpoint spec drift: the observed status belongs to a route the
+ * spec does not describe, so attaching it to any spec endpoint would be
+ * fabricated (that was the phantom-drift bug — see the TIER 3 guard).
+ *
+ * `registeredMethods` lists the spec methods that DO exist at the same path,
+ * which distinguishes the two flavors:
+ *   - []            → the path is entirely unknown to the spec
+ *   - e.g. ['POST'] → a 405 method-guard test on a POST-only route: the
+ *                     path is registered, the method is not. If the spec
+ *                     later declares 405 on one of those endpoints, the
+ *                     method-agnostic fallback will credit it there and the
+ *                     observation disappears.
+ *
+ * MCP / JSON-RPC tests (jsonrpcMethod set) are excluded — they are reported
+ * by the dedicated MCP coverage section.
+ */
+export function collectUnregisteredRoutes(
+  testEntries: TestEntry[],
+  specEndpoints: SpecEndpoint[],
+): UnregisteredRoute[] {
+  const routes: UnregisteredRoute[] = [];
+  for (const test of testEntries) {
+    if (test.matchedSpecKey) continue;
+    if (test.jsonrpcMethod) continue;
+    const registeredMethods = specEndpoints
+      .filter(ep => ep.path === test.staticPath)
+      .map(ep => ep.method);
+    routes.push({
+      method: test.method,
+      path: test.staticPath,
+      testName: test.name,
+      testFile: test.file,
+      expectedStatus: test.expectedStatus,
+      observedStatus: test.runResult?.httpStatus,
+      registeredMethods,
+    });
+  }
+  return routes;
 }

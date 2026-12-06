@@ -9,9 +9,9 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { matchTests, matchTestToSpecEndpoint, isDynamic } from '../commands/coverage/matcher.js';
+import { matchTests, matchTestToSpecEndpoint, isDynamic, collectUnregisteredRoutes } from '../commands/coverage/matcher.js';
 import { extractCovers, stripQueryString } from '../commands/coverage/test-collector.js';
-import { computeParameterCoverage } from '../commands/coverage/analyzer.js';
+import { computeParameterCoverage, computeSpecDrift } from '../commands/coverage/analyzer.js';
 import type { TestEntry, SpecEndpoint, CoverAnnotation } from '../commands/coverage/types.js';
 
 // ---------------------------------------------------------------------------
@@ -633,5 +633,106 @@ describe('computeParameterCoverage() — query params from path are detected', (
     assert.equal(params2.find(p => p.name === 'status')!.tested, true);
     assert.equal(params2.find(p => p.name === 'limit')!.tested, false);
     assert.equal(params2.find(p => p.name === 'offset')!.tested, false);
+  });
+});
+
+// ===========================================================================
+// Unregistered routes (task #129): a test hitting a route absent from the
+// spec must NOT be attributed to the nearest spec child — that manufactured
+// phantom coverage and phantom spec drift (the GET /api/stimulus →
+// GET /api/stimulus/schema 405 case relayed from enigma-prime, task #127).
+// ===========================================================================
+
+/** Attach a green run result so computeSpecDrift sees an observed status. */
+function withObserved(t: TestEntry, httpStatus: number): TestEntry {
+  t.runResult = { httpStatus, durationMs: 5, status: 'passed', assertionsPassed: true };
+  return t;
+}
+
+describe('matchTests() — unregistered routes are not attributed to spec children', () => {
+  test('GET on POST-only route asserting 405 is NOT attributed to same-method spec child', () => {
+    const specs = [
+      makeSpecEndpoint('POST', '/api/stimulus', ['202', '400']),
+      makeSpecEndpoint('GET', '/api/stimulus/schema', ['200']),
+    ];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus', 405), 405)];
+
+    matchTests(tests, specs);
+
+    // Unmatched: no phantom attribution to the schema child
+    assert.equal(tests[0]!.matchedSpecKey, undefined);
+    assert.equal(specs[0]!.tests.length, 0); // POST not credited (spec documents no 405)
+    assert.equal(specs[1]!.tests.length, 0); // schema child NOT credited — was the phantom
+
+    // And therefore no drift entries at all
+    const drift = computeSpecDrift(specs);
+    assert.equal(drift.entries.length, 0);
+  });
+
+  test('same case with 405 declared on POST → method-agnostic fallback credits POST, not the child', () => {
+    const specs = [
+      makeSpecEndpoint('POST', '/api/stimulus', ['202', '400', '405']),
+      makeSpecEndpoint('GET', '/api/stimulus/schema', ['200']),
+    ];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus', 405), 405)];
+
+    matchTests(tests, specs);
+
+    assert.equal(tests[0]!.matchedSpecKey, 'POST /api/stimulus');
+    assert.equal(specs[0]!.tests.length, 1); // method-guard credited to the route
+    assert.equal(specs[1]!.tests.length, 0); // schema child untouched
+
+    const drift = computeSpecDrift(specs);
+    assert.equal(drift.entries.length, 0); // 405 is documented where it belongs
+  });
+
+  test('fully-static unregistered route with non-405 status stays unmatched', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/stimulus/schema', ['200'])];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus', 200), 200)];
+
+    matchTests(tests, specs);
+
+    assert.equal(tests[0]!.matchedSpecKey, undefined);
+    assert.equal(specs[0]!.tests.length, 0);
+  });
+
+  test('TIER 3 prefix fallback still works for dynamic-tail test paths', () => {
+    const specs = [
+      makeSpecEndpoint('GET', '/api/vc/workspaces/{workspaceId}/diff', ['200']),
+    ];
+    const match = matchTestToSpecEndpoint('GET', '/api/vc/workspaces/{workspaceId}', specs);
+    assert.ok(match, 'wildcarded test path should still prefix-match the spec child');
+    assert.equal(match!.path, '/api/vc/workspaces/{workspaceId}/diff');
+  });
+});
+
+describe('collectUnregisteredRoutes()', () => {
+  test('lists unmatched tests with same-path registered spec methods', () => {
+    const specs = [
+      makeSpecEndpoint('POST', '/api/stimulus', ['202', '400']),
+      makeSpecEndpoint('GET', '/api/stimulus/schema', ['200']),
+    ];
+    const tests = [
+      withObserved(makeTest('GET', '/api/stimulus', 405), 405),
+      withObserved(makeTest('GET', '/api/stimulus/schema', 200), 200),
+    ];
+
+    matchTests(tests, specs);
+    const routes = collectUnregisteredRoutes(tests, specs);
+
+    assert.equal(routes.length, 1);
+    assert.equal(routes[0]!.method, 'GET');
+    assert.equal(routes[0]!.path, '/api/stimulus');
+    assert.equal(routes[0]!.expectedStatus, 405);
+    assert.equal(routes[0]!.observedStatus, 405);
+    assert.deepEqual(routes[0]!.registeredMethods, ['POST']); // method-guard note
+  });
+
+  test('returns empty when every test matches', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/stimulus/schema', ['200'])];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus/schema', 200), 200)];
+
+    matchTests(tests, specs);
+    assert.deepEqual(collectUnregisteredRoutes(tests, specs), []);
   });
 });

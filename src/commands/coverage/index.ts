@@ -38,6 +38,7 @@ import type {
   EndpointBodyFieldCoverage,
   EndpointQualityScore,
   CoverageGap,
+  UnregisteredRoute,
   EndpointRiskScore,
   EndpointTestingProfile,
   DependencyGraph,
@@ -47,7 +48,7 @@ import type {
 } from './types.js';
 import { extractSpecEndpoints } from './spec-extractor.js';
 import { collectTestEntries } from './test-collector.js';
-import { matchTests } from './matcher.js';
+import { matchTests, collectUnregisteredRoutes } from './matcher.js';
 import {
   buildSummary,
   computeResponseCodeCoverage,
@@ -130,6 +131,11 @@ export async function coverage(args: import('./types.js').CoverageArgs): Promise
 
   // 6. Match tests → spec endpoints
   matchTests(testEntries, specEndpoints);
+
+  // 6b. Tests that hit routes absent from the spec (unregistered method+path).
+  // Route-level observations only — never attributed to a spec endpoint, so
+  // they can't manufacture phantom coverage or phantom spec drift (task #129).
+  const unregisteredRoutes = collectUnregisteredRoutes(testEntries, specEndpoints);
 
   const coverageConfig = resolveCoverageConfig(config);
 
@@ -248,14 +254,20 @@ export async function coverage(args: import('./types.js').CoverageArgs): Promise
   const specDrift: SpecDriftReport | null = runSummary ? computeSpecDrift(specEndpoints, suppressedDrift) : null;
 
   // 13. Compute gaps (Story 11 + Story 13 extension)
-  const gaps: CoverageGap[] = collectAllGaps(
-    specEndpoints,
-    responseCodeCoverage,
-    parameterCoverage,
-    bodyFieldCoverage,
-    qualityScores,
-    testingProfiles,
-  );
+  const gaps: CoverageGap[] = [
+    ...collectAllGaps(
+      specEndpoints,
+      responseCodeCoverage,
+      parameterCoverage,
+      bodyFieldCoverage,
+      qualityScores,
+      testingProfiles,
+    ),
+    // Route-level observations for tests hitting routes absent from the spec.
+    // LOW severity — informational for spec authors, deliberately NOT counted
+    // as per-endpoint "Spec drift" (task #129).
+    ...unregisteredRoutes.map(unregisteredRouteGap),
+  ];
 
   // 14. Compute dependency graph (Story 14 — only when --deps is set)
   let dependencyGraph: DependencyGraph | null = null;
@@ -307,7 +319,19 @@ export async function coverage(args: import('./types.js').CoverageArgs): Promise
           scopedEndpoints.add(`${ep.method} ${ep.path}`);
         }
       }
-      scopedGaps = gaps.filter(g => scopedEndpoints.has(g.endpoint));
+      scopedGaps = gaps.filter(g => {
+        // Issue 7: spec-endpoint gaps stay only when the endpoint is exercised
+        // by the scoped collection(s). Unregistered-route observations have no
+        // spec endpoint — keep them when the test itself belongs to a scoped
+        // collection (file is "tests/collections/<collection>/...").
+        if (g.category === 'Unregistered route') {
+          const coll = g.file
+            ?.replace(/\\/g, '/')
+            .match(/^tests\/collections\/([^/]+)\//)?.[1];
+          return coll !== undefined && collSet.has(coll);
+        }
+        return scopedEndpoints.has(g.endpoint);
+      });
     }
 
     let output = renderSummaryHeaderStr(summary, runSummary);
@@ -433,6 +457,28 @@ function renderSummaryHeaderStr(summary: import('./types.js').CoverageSummary, r
   }
   lines.push('');
   return lines.join('\n') + '\n';
+}
+
+/**
+ * Route-level gap entry for a test hitting a route absent from the spec.
+ * LOW severity — informational for spec authors, never per-endpoint drift.
+ */
+function unregisteredRouteGap(r: UnregisteredRoute): CoverageGap {
+  const bits: string[] = [];
+  if (r.expectedStatus !== undefined) bits.push(`asserts ${r.expectedStatus}`);
+  if (r.observedStatus !== undefined) bits.push(`observed ${r.observedStatus}`);
+  let detail = `test "${r.testName}" hits a route absent from the spec`;
+  if (bits.length > 0) detail += ` (${bits.join(', ')})`;
+  if (r.registeredMethods.length > 0) {
+    detail += ` — path registered for: ${r.registeredMethods.join(', ')}`;
+  }
+  return {
+    severity: 'LOW',
+    category: 'Unregistered route',
+    endpoint: `${r.method} ${r.path}`,
+    detail,
+    file: r.testFile,
+  };
 }
 
 function renderGapsStr(summary: import('./types.js').CoverageSummary, gaps: CoverageGap[], riskScores?: EndpointRiskScore[], top?: number): string {
