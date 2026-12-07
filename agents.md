@@ -191,6 +191,16 @@ npm run pkg:linux             # bun compile → bin/shogun-linux-x64
 
 ---
 
+## Git & PR Discipline
+
+Non-negotiable workflow rules. These exist because content was nearly lost once: PR #42 was merged into a non-`main` branch (`fix/failures-order-null-base-url-echo`) that then sat **PR-less for 3 days**, and a release build cut from `main` shipped without the deployed content. It took a content re-land (PR #44) plus a manual close-out PR (#45) to repair.
+
+1. **Never push a branch without an open PR.** Pushing and PR creation are one atomic step — push, then immediately open the PR (a draft PR if work is still in progress). A pushed branch with no PR is a lost branch.
+2. **After any rebase or force-push, verify the PR still exists and is open.** Never rely on a prior session's state — list the open PRs and confirm the branch's PR is among them.
+3. **Never merge a PR into a branch other than `main`** unless the stacking is deliberate, stated in the PR description up front, and a same-session follow-up PR to `main` covers the stacked content.
+4. **Delete the branch immediately after its PR merges.** Merged-but-lingering branches invite exactly the stranding described above.
+5. **Verify build bases by content, not labels.** Before cutting a release/deploy binary, confirm the build base actually contains the previously deployed content (tree-hash comparison against the deployed source), not just the expected version string.
+
 ## Engineering Principles
 
 ### Cross-Platform Path Handling
