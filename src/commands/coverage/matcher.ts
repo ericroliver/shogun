@@ -152,6 +152,9 @@ function pathsMatch(testPath: string, testSegs: string[], specPath: string): boo
  *
  * TIER 1: Exact match on method + path
  * TIER 2: Segment-count-equal template match (wildcard segment alignment)
+ * TIER 2.5: Trailing-param template spanning — a spec template whose final
+ *   segment is a {param} matches a concrete path with MORE segments when
+ *   that route param legally contains slashes (slash-bearing params)
  * TIER 3: Prefix fallback for multi-segment dynamic tails
  */
 export function matchTestToSpecEndpoint(
@@ -203,6 +206,48 @@ export function matchTestToSpecEndpoint(
 
   if (bestCandidate) return bestCandidate;
 
+  // TIER 2.5 — trailing-param template spanning
+  // A spec template whose FINAL segment is a {param} may match a concrete
+  // path with MORE segments when the param legally contains slashes — e.g.
+  // GET /api/fs/exists/{filePath} matches
+  // GET /api/fs/exists/nonexistent/path/xyz.txt (the {filePath} route param
+  // absorbs the whole multi-segment tail). Only TRAILING params span
+  // segments — middle params stay single-segment (TIER 2 territory) — and
+  // equal segment counts remain TIER 2's. Without this tier, every concrete
+  // path under a slash-bearing route param fails TIER 1/2, is (correctly)
+  // refused phantom attribution by the TIER 3 guard, and then gets filed as
+  // an "Unregistered route" false positive by collectUnregisteredRoutes().
+  let spanCandidate: SpecEndpoint | undefined;
+  let spanScore = -1;
+
+  for (const endpoint of sameMethod) {
+    const specSegs = endpoint.path.split('/').map(seg => /^\{.+\}$/.test(seg) ? '__W__' : seg);
+    const lastSpecSeg = specSegs[specSegs.length - 1];
+    // Must end in a {param} and have FEWER segments than the test path
+    if (lastSpecSeg !== '__W__' || specSegs.length >= testSegs.length) continue;
+
+    let score = 0;
+    let mismatch = false;
+    for (let i =  0; i < specSegs.length - 1; i++) {
+      const t = testSegs[i]!;
+      const s = specSegs[i]!;
+      if (t === '__W__' || s === '__W__') continue;
+      if (t === s) {
+        score++;
+      } else {
+        mismatch = true;
+        break;
+      }
+    }
+
+    if (!mismatch && score > spanScore) {
+      spanScore = score;
+      spanCandidate = endpoint;
+    }
+  }
+
+  if (spanCandidate) return spanCandidate;
+
   // TIER 3 — prefix fallback for multi-segment dynamic tails
   // Find the static prefix: segments before the first __W__
   const firstWild = testSegs.indexOf('__W__');
@@ -248,20 +293,52 @@ export function isDynamic(seg: string): boolean {
 }
 
 /**
+ * True when specPath's template matches testPath, allowing a TRAILING
+ * {param} to absorb multiple concrete segments (slash-bearing route
+ * params — TIER 2.5 semantics). Equal-segment-count template matches
+ * (single-segment params) also count; middle params stay single-segment.
+ */
+export function templateMatchesPath(testPath: string, specPath: string): boolean {
+  const specSegs = specPath.split('/').map(seg => /^\{.+\}$/.test(seg) ? '__W__' : seg);
+  const testSegs = testPath.split('/').map(seg => isDynamic(seg) ? '__W__' : seg);
+
+  const segsMatch = (count: number): boolean => {
+    for (let i = 0; i < count; i++) {
+      const t = testSegs[i]!;
+      const s = specSegs[i]!;
+      if (t === '__W__' || s === '__W__') continue;
+      if (t !== s) return false;
+    }
+    return true;
+  };
+
+  // Equal segment count — TIER 2 template semantics
+  if (specSegs.length === testSegs.length) return segsMatch(specSegs.length);
+
+  // Trailing-param spanning — TIER 2.5 semantics
+  if (specSegs.length < testSegs.length &&
+      specSegs[specSegs.length - 1] === '__W__') {
+    return segsMatch(specSegs.length - 1);
+  }
+
+  return false;
+}
+
+/**
  * Collect tests that matched no spec endpoint — they hit routes absent from
  * the spec (unregistered method+path). These are route-level observations,
  * NOT per-endpoint spec drift: the observed status belongs to a route the
  * spec does not describe, so attaching it to any spec endpoint would be
  * fabricated (that was the phantom-drift bug — see the TIER 3 guard).
  *
- * `registeredMethods` lists the spec methods that DO exist at the same path,
- * which distinguishes the two flavors:
- *   - []            → the path is entirely unknown to the spec
- *   - e.g. ['POST'] → a 405 method-guard test on a POST-only route: the
- *                     path is registered, the method is not. If the spec
- *                     later declares 405 on one of those endpoints, the
- *                     method-agnostic fallback will credit it there and the
- *                     observation disappears.
+ * `registeredMethods` lists the spec methods that DO exist for the path:
+ *   - exact methods first (same literal path), e.g. ['POST'] for a
+ *     405 method-guard test on a POST-only route;
+ *   - otherwise template matches (same trailing-span semantics as the
+ *     matcher), noted as "GET (template /api/graph/nodes/{path})" so a
+ *     method-guard residual on a registered route pattern stays honest
+ *     about what the spec actually registers;
+ *   - [] → the path is entirely unknown to the spec.
  *
  * MCP / JSON-RPC tests (jsonrpcMethod set) are excluded — they are reported
  * by the dedicated MCP coverage section.
@@ -274,9 +351,14 @@ export function collectUnregisteredRoutes(
   for (const test of testEntries) {
     if (test.matchedSpecKey) continue;
     if (test.jsonrpcMethod) continue;
-    const registeredMethods = specEndpoints
+    const exactMethods = specEndpoints
       .filter(ep => ep.path === test.staticPath)
       .map(ep => ep.method);
+    const registeredMethods = exactMethods.length > 0
+      ? exactMethods
+      : specEndpoints
+          .filter(ep => templateMatchesPath(test.staticPath, ep.path))
+          .map(ep => `${ep.method} (template ${ep.path})`);
     routes.push({
       method: test.method,
       path: test.staticPath,
