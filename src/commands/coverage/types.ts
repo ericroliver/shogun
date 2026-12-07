@@ -248,6 +248,30 @@ export interface CoverageGap {
 }
 
 // ---------------------------------------------------------------------------
+// Unregistered routes (task #129)
+// ---------------------------------------------------------------------------
+
+/**
+ * A test that hits a route absent from the spec (unregistered method+path).
+ * Route-level observation — never attributed to a spec endpoint, and never
+ * reported as per-endpoint spec drift (the observed status belongs to a
+ * route the spec does not describe).
+ */
+export interface UnregisteredRoute {
+  /** Test method, e.g. GET */
+  method: string;
+  /** Test path (static form), e.g. /api/stimulus */
+  path: string;
+  testName: string;
+  testFile: string;
+  expectedStatus?: number;
+  /** Observed status from the joined run result, when present */
+  observedStatus?: number;
+  /** Spec methods registered at the same path — the 405 method-guard case, e.g. ['POST'] */
+  registeredMethods: string[];
+}
+
+// ---------------------------------------------------------------------------
 // Risk score (Story 12)
 // ---------------------------------------------------------------------------
 
