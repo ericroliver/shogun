@@ -9,9 +9,9 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { matchTests, matchTestToSpecEndpoint, isDynamic } from '../commands/coverage/matcher.js';
+import { matchTests, matchTestToSpecEndpoint, isDynamic, collectUnregisteredRoutes, templateMatchesPath } from '../commands/coverage/matcher.js';
 import { extractCovers, stripQueryString } from '../commands/coverage/test-collector.js';
-import { computeParameterCoverage } from '../commands/coverage/analyzer.js';
+import { computeParameterCoverage, computeSpecDrift } from '../commands/coverage/analyzer.js';
 import type { TestEntry, SpecEndpoint, CoverAnnotation } from '../commands/coverage/types.js';
 
 // ---------------------------------------------------------------------------
@@ -633,5 +633,200 @@ describe('computeParameterCoverage() — query params from path are detected', (
     assert.equal(params2.find(p => p.name === 'status')!.tested, true);
     assert.equal(params2.find(p => p.name === 'limit')!.tested, false);
     assert.equal(params2.find(p => p.name === 'offset')!.tested, false);
+  });
+});
+
+// ===========================================================================
+// Unregistered routes (task #129): a test hitting a route absent from the
+// spec must NOT be attributed to the nearest spec child — that manufactured
+// phantom coverage and phantom spec drift (the GET /api/stimulus →
+// GET /api/stimulus/schema 405 case relayed from enigma-prime, task #127).
+// ===========================================================================
+
+/** Attach a green run result so computeSpecDrift sees an observed status. */
+function withObserved(t: TestEntry, httpStatus: number): TestEntry {
+  t.runResult = { httpStatus, durationMs: 5, status: 'passed', assertionsPassed: true };
+  return t;
+}
+
+describe('matchTests() — unregistered routes are not attributed to spec children', () => {
+  test('GET on POST-only route asserting 405 is NOT attributed to same-method spec child', () => {
+    const specs = [
+      makeSpecEndpoint('POST', '/api/stimulus', ['202', '400']),
+      makeSpecEndpoint('GET', '/api/stimulus/schema', ['200']),
+    ];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus', 405), 405)];
+
+    matchTests(tests, specs);
+
+    // Unmatched: no phantom attribution to the schema child
+    assert.equal(tests[0]!.matchedSpecKey, undefined);
+    assert.equal(specs[0]!.tests.length, 0); // POST not credited (spec documents no 405)
+    assert.equal(specs[1]!.tests.length, 0); // schema child NOT credited — was the phantom
+
+    // And therefore no drift entries at all
+    const drift = computeSpecDrift(specs);
+    assert.equal(drift.entries.length, 0);
+  });
+
+  test('same case with 405 declared on POST → method-agnostic fallback credits POST, not the child', () => {
+    const specs = [
+      makeSpecEndpoint('POST', '/api/stimulus', ['202', '400', '405']),
+      makeSpecEndpoint('GET', '/api/stimulus/schema', ['200']),
+    ];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus', 405), 405)];
+
+    matchTests(tests, specs);
+
+    assert.equal(tests[0]!.matchedSpecKey, 'POST /api/stimulus');
+    assert.equal(specs[0]!.tests.length, 1); // method-guard credited to the route
+    assert.equal(specs[1]!.tests.length, 0); // schema child untouched
+
+    const drift = computeSpecDrift(specs);
+    assert.equal(drift.entries.length, 0); // 405 is documented where it belongs
+  });
+
+  test('fully-static unregistered route with non-405 status stays unmatched', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/stimulus/schema', ['200'])];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus', 200), 200)];
+
+    matchTests(tests, specs);
+
+    assert.equal(tests[0]!.matchedSpecKey, undefined);
+    assert.equal(specs[0]!.tests.length, 0);
+  });
+
+  test('TIER 3 prefix fallback still works for dynamic-tail test paths', () => {
+    const specs = [
+      makeSpecEndpoint('GET', '/api/vc/workspaces/{workspaceId}/diff', ['200']),
+    ];
+    const match = matchTestToSpecEndpoint('GET', '/api/vc/workspaces/{workspaceId}', specs);
+    assert.ok(match, 'wildcarded test path should still prefix-match the spec child');
+    assert.equal(match!.path, '/api/vc/workspaces/{workspaceId}/diff');
+  });
+});
+
+describe('collectUnregisteredRoutes()', () => {
+  test('lists unmatched tests with same-path registered spec methods', () => {
+    const specs = [
+      makeSpecEndpoint('POST', '/api/stimulus', ['202', '400']),
+      makeSpecEndpoint('GET', '/api/stimulus/schema', ['200']),
+    ];
+    const tests = [
+      withObserved(makeTest('GET', '/api/stimulus', 405), 405),
+      withObserved(makeTest('GET', '/api/stimulus/schema', 200), 200),
+    ];
+
+    matchTests(tests, specs);
+    const routes = collectUnregisteredRoutes(tests, specs);
+
+    assert.equal(routes.length, 1);
+    assert.equal(routes[0]!.method, 'GET');
+    assert.equal(routes[0]!.path, '/api/stimulus');
+    assert.equal(routes[0]!.expectedStatus, 405);
+    assert.equal(routes[0]!.observedStatus, 405);
+    assert.deepEqual(routes[0]!.registeredMethods, ['POST']); // method-guard note
+  });
+
+  test('returns empty when every test matches', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/stimulus/schema', ['200'])];
+    const tests = [withObserved(makeTest('GET', '/api/stimulus/schema', 200), 200)];
+
+    matchTests(tests, specs);
+    assert.deepEqual(collectUnregisteredRoutes(tests, specs), []);
+  });
+});
+
+// ===========================================================================
+// TIER 2.5 — trailing {param} templates span multi-segment concrete tails
+// (slash-bearing route params; false positives reported via task #131)
+// ===========================================================================
+
+describe('matchTestToSpecEndpoint() — trailing {param} template spans multi-segment tails', () => {
+  test('concrete multi-segment path attributes to trailing-param template', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/fs/exists/{filePath}', ['200', '404'])];
+    const match = matchTestToSpecEndpoint('GET', '/api/fs/exists/nonexistent/path/xyz.txt', specs);
+    assert.equal(match?.path, '/api/fs/exists/{filePath}');
+  });
+
+  test('prefers the longest static prefix among spanning candidates', () => {
+    const specs = [
+      makeSpecEndpoint('GET', '/api/fs/{path}'),
+      makeSpecEndpoint('GET', '/api/fs/exists/{filePath}'),
+    ];
+    const match = matchTestToSpecEndpoint('GET', '/api/fs/exists/a/b/c.txt', specs);
+    assert.equal(match?.path, '/api/fs/exists/{filePath}');
+  });
+
+  test('does not span when a middle segment mismatches', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/{ws}/files/{filePath}')];
+    const match = matchTestToSpecEndpoint('GET', '/api/w1/x/files/a.txt', specs);
+    assert.equal(match, undefined);
+  });
+
+  test('spanning stays within the same method', () => {
+    const specs = [makeSpecEndpoint('POST', '/api/fs/exists/{filePath}')];
+    const match = matchTestToSpecEndpoint('GET', '/api/fs/exists/a/b.txt', specs);
+    assert.equal(match, undefined);
+  });
+});
+
+describe('matchTests() + collectUnregisteredRoutes() — slash-bearing params are not false positives', () => {
+  test('multi-segment concrete path under trailing-param template leaves no Unregistered route entry', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/fs/exists/{filePath}', ['200', '404'])];
+    const entry = makeTest('GET', '/api/fs/exists/nonexistent/path/xyz.txt', 404);
+    matchTests([entry], specs);
+    assert.equal(entry.matchedSpecKey, 'GET /api/fs/exists/{filePath}');
+    assert.equal(specs[0]!.tests.length, 1);
+    assert.deepEqual(collectUnregisteredRoutes([entry], specs), []);
+  });
+
+  test('fully-static path with NO spanning template still surfaces as unregistered (phantom guard intact)', () => {
+    const specs = [makeSpecEndpoint('GET', '/api/stimulus/schema', ['200'])];
+    const entry = withObserved(makeTest('GET', '/api/stimulus', 405), 405);
+    matchTests([entry], specs);
+    assert.equal(entry.matchedSpecKey, undefined);
+    const routes = collectUnregisteredRoutes([entry], specs);
+    assert.equal(routes.length, 1);
+    assert.equal(routes[0]!.path, '/api/stimulus');
+    assert.deepEqual(routes[0]!.registeredMethods, []);
+  });
+});
+
+describe('templateMatchesPath() + collectUnregisteredRoutes() — template-aware registeredMethods', () => {
+  test('dynamic method-guard path lists template methods when exact path is unregistered', () => {
+    const specs = [
+      makeSpecEndpoint('GET', '/api/graph/nodes/{path}'),
+      makeSpecEndpoint('PUT', '/api/graph/nodes/{path}'),
+    ];
+    const entry = withObserved(makeTest('PATCH', '/api/graph/nodes/__placeholder__', 405), 405);
+    matchTests([entry], specs);
+    assert.equal(entry.matchedSpecKey, undefined);
+    const routes = collectUnregisteredRoutes([entry], specs);
+    assert.equal(routes.length, 1);
+    assert.deepEqual(routes[0]!.registeredMethods, [
+      'GET (template /api/graph/nodes/{path})',
+      'PUT (template /api/graph/nodes/{path})',
+    ]);
+  });
+
+  test('exact-path methods keep precedence and plain format (no template suffix)', () => {
+    const specs = [makeSpecEndpoint('POST', '/api/stimulus')];
+    const entry = withObserved(makeTest('GET', '/api/stimulus', 405), 405);
+    matchTests([entry], specs);
+    const routes = collectUnregisteredRoutes([entry], specs);
+    assert.equal(routes.length, 1);
+    assert.deepEqual(routes[0]!.registeredMethods, ['POST']);
+  });
+
+  test('templateMatchesPath: equal-count template match (single-segment params)', () => {
+    assert.equal(templateMatchesPath('/api/w1/files/a.txt', '/api/{ws}/files/{filePath}'), true);
+    assert.equal(templateMatchesPath('/api/w1/x/files/a.txt', '/api/{ws}/files/{filePath}'), false);
+  });
+
+  test('templateMatchesPath: trailing-param spans multi-segment tails', () => {
+    assert.equal(templateMatchesPath('/api/fs/exists/a/b/c.txt', '/api/fs/exists/{filePath}'), true);
+    assert.equal(templateMatchesPath('/api/fs/exists/a.txt', '/api/fs/exists/{filePath}'), true);
+    assert.equal(templateMatchesPath('/api/fs/x/a/b.txt', '/api/fs/exists/{filePath}'), false);
   });
 });
