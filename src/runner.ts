@@ -42,6 +42,7 @@ import { buildEvaluationPrompt, parseEvaluatorResponse, validateCriteriaCorrespo
 import { resolveEvaluationConfig } from './loader.js';
 import { getSnapshotProvider, isSnapshotConfigured } from './snapshots/registry.js';
 import { redactUrl } from './redact.js';
+import { extractBodyFieldNames } from './body-utils.js';
 
 export interface RunOptions {
   env?: string;
@@ -745,6 +746,20 @@ async function runHttpTest(
     content_type: (req as { content_type?: string }).content_type,
   };
 
+  // Runtime request-body field tracking (#148): ctx.http.* calls made from
+  // this test's pre/post scripts are recorded by the script wrapper and
+  // extracted to field names here. Raw bodies never leave script memory.
+  const scriptHttpCalls: Array<{ method: string; path: string; body: unknown }> = [];
+  const toResultHttpCalls = (
+    calls: Array<{ method: string; path: string; body: unknown }>,
+  ): Array<{ method: string; path: string; fields: string[] }> => calls
+    .map(call => ({
+      method: call.method.toUpperCase(),
+      path: call.path,
+      fields: extractBodyFieldNames(call.body),
+    }))
+    .filter(call => call.fields.length > 0);
+
   // Pre-script
   let preMs = 0;
   if (test.pre) {
@@ -765,6 +780,9 @@ async function runHttpTest(
         process.stderr.write(`[runner] pre-script done: passed=${preResult.passed}, preMs=${preMs}, error=${preResult.error ?? 'none'}, reqMutations=${JSON.stringify(preResult.requestMutations ?? {}).slice(0, 200)}, varMutations=${JSON.stringify(preResult.varMutations ?? {}).slice(0, 200)}\n`);
       }
       scriptOutput.push(...preResult.logs);
+      if (preResult.httpCalls && preResult.httpCalls.length > 0) {
+        scriptHttpCalls.push(...preResult.httpCalls);
+      }
       if (!preResult.passed) {
         return makeFailedResult(test.name, file, startMs, {}, `Pre-script failed: ${preResult.error}`, scriptOutput);
       }
@@ -782,6 +800,16 @@ async function runHttpTest(
 
   // Execute HTTP request
   let response: ShogunResponse;
+
+  // Runtime request-body field tracking (#148): capture the FINAL body's
+  // top-level field names — after pre-script mutations and wrapper resolution.
+  // This is what the coverage scanner merges with its static YAML analysis so
+  // dynamically-built bodies (variable-built objects, JSON.stringify'd
+  // strings, fixture files, form parts) register as covered. Field names
+  // only — raw body values never enter run artifacts.
+  const sentBodyFields = extractBodyFieldNames(request.body);
+  const resultHttpCalls = toResultHttpCalls(scriptHttpCalls);
+
   try {
     if (process.env.SHOGUN_DEBUG) {
       // SECURITY: redact sensitive query params/userinfo from the URL before logging
@@ -800,7 +828,10 @@ async function runHttpTest(
     // from HTTP responses — label them clearly in the test result.
     const isTransportFailure = err instanceof Error && err.name === 'CurlTransportError';
     const prefix = isTransportFailure ? 'request transport failure' : 'curl failed';
-    return makeFailedResult(test.name, file, startMs, {}, `${prefix}: ${err}`, scriptOutput);
+    return makeFailedResult(test.name, file, startMs, {}, `${prefix}: ${err}`, scriptOutput, {
+      ...(sentBodyFields.length > 0 ? { sentBodyFields } : {}),
+      ...(resultHttpCalls.length > 0 ? { httpCalls: resultHttpCalls } : {}),
+    });
   }
 
   // Assertions
@@ -837,6 +868,9 @@ async function runHttpTest(
       });
       postMs = Date.now() - postStart;
       scriptOutput.push(...postResult.logs);
+      if (postResult.httpCalls && postResult.httpCalls.length > 0) {
+        scriptHttpCalls.push(...postResult.httpCalls);
+      }
       applyVarMutations(opts.vars, postResult.varMutations);
       assertions.postScript = postResult.passed;
       if (!postResult.passed) {
@@ -866,6 +900,8 @@ async function runHttpTest(
     otherMs: Math.max(0, durationMs - curlMs - assertMs - preMs - postMs),
   };
 
+  const finalHttpCalls = toResultHttpCalls(scriptHttpCalls);
+
   return {
     name: test.name,
     file,
@@ -879,6 +915,9 @@ async function runHttpTest(
     ...(finalStatus === 'failed' || opts.verbose
       ? { resolvedRequest: request, resolvedResponse: response }
       : {}),
+    // Runtime request-body field tracking (#148): names only, never raw values
+    ...(sentBodyFields.length > 0 ? { sentBodyFields } : {}),
+    ...(finalHttpCalls.length > 0 ? { httpCalls: finalHttpCalls } : {}),
   };
 }
 
@@ -1685,6 +1724,7 @@ export function makeFailedResult(
   assertions: Record<string, unknown>,
   error: string,
   scriptOutput: string[],
+  extra?: Partial<TestResult>,
 ): TestResult {
   return {
     name,
@@ -1694,6 +1734,7 @@ export function makeFailedResult(
     assertions,
     error,
     scriptOutput: scriptOutput.length ? scriptOutput : undefined,
+    ...extra,
   };
 }
 

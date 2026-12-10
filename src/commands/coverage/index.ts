@@ -48,7 +48,7 @@ import type {
 } from './types.js';
 import { extractSpecEndpoints } from './spec-extractor.js';
 import { collectTestEntries } from './test-collector.js';
-import { matchTests, collectUnregisteredRoutes } from './matcher.js';
+import { matchTests, collectUnregisteredRoutes, collectHttpCallFieldCoverage } from './matcher.js';
 import {
   buildSummary,
   computeResponseCodeCoverage,
@@ -170,9 +170,11 @@ export async function coverage(args: import('./types.js').CoverageArgs): Promise
 
     // Compute summary for the newer run
     joinRunResultsToTests(testEntries, newerRun);
+    // Runtime ctx.http.* call field attribution (#148) — after the run join
+    const httpCallFieldCoverage = collectHttpCallFieldCoverage(testEntries, specEndpoints);
     const responseCodeCoverage = computeResponseCodeCoverage(specEndpoints);
     const parameterCoverage = computeParameterCoverage(specEndpoints);
-    const bodyFieldCoverage = computeBodyFieldCoverage(specEndpoints);
+    const bodyFieldCoverage = computeBodyFieldCoverage(specEndpoints, httpCallFieldCoverage);
     const qualityScores = computeAssertionQuality(specEndpoints);
     const riskScores = computeRiskScores(specEndpoints, responseCodeCoverage, parameterCoverage, bodyFieldCoverage, qualityScores, coverageConfig.riskWeights);
     const testingProfiles = computeTestingProfiles(specEndpoints, coverageConfig.expectedTagsByMethod);
@@ -228,8 +230,11 @@ export async function coverage(args: import('./types.js').CoverageArgs): Promise
     computeResponseCodeCoverage(specEndpoints);
   const parameterCoverage: EndpointParameterCoverage[] =
     computeParameterCoverage(specEndpoints);
+  // Runtime ctx.http.* call field attribution (#148) — after the run join.
+  // Entries without run data carry no httpCalls → empty map → no change.
+  const httpCallFieldCoverage = collectHttpCallFieldCoverage(testEntries, specEndpoints);
   const bodyFieldCoverage: EndpointBodyFieldCoverage[] =
-    computeBodyFieldCoverage(specEndpoints);
+    computeBodyFieldCoverage(specEndpoints, httpCallFieldCoverage);
   const qualityScores: EndpointQualityScore[] =
     computeAssertionQuality(specEndpoints);
 

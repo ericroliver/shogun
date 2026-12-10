@@ -64,3 +64,91 @@ export function buildFormEncodedBody(body: Record<string, unknown>): string {
   }
   return pairs.join('&');
 }
+
+// ---------------------------------------------------------------------------
+// Runtime request-body field extraction (coverage — task #148)
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract the top-level field NAMES of a request body value — for runtime
+ * request-body field tracking in the coverage scanner.
+ *
+ * Handles every body shape shogun can send, mirroring resolveRequestBody()
+ * and the backends' multipart detection:
+ *
+ *   - `{ inline: {...} }`   — RequestBody wrapper (YAML) → inline value's keys
+ *   - `{ file: "x.json" }` — RequestBody wrapper → fixture file contents' keys
+ *   - `{ form_fields, form_files }` (truthy) — multipart → part names
+ *   - plain object          — pre-script mutation (`ctx.request.body = {...}`) → own keys
+ *   - JSON string          — JSON.stringify'd in a pre-script → parsed object's keys
+ *   - urlencoded string    — "a=1&b=2" → param names
+ *
+ * Nested objects are NOT traversed — only top-level keys, matching the
+ * spec-extractor's top-level-field behaviour. Arrays and primitives have no
+ * named fields → []. Unparseable strings → [].
+ */
+export function extractBodyFieldNames(body: unknown): string[] {
+  if (body === null || body === undefined) return [];
+
+  if (typeof body === 'object' && !Array.isArray(body)) {
+    const rb = body as {
+      inline?: unknown;
+      file?: unknown;
+      form_fields?: Record<string, unknown>;
+      form_files?: Record<string, unknown>;
+    };
+
+    // RequestBody wrapper — same resolution order as resolveRequestBody()
+    if (rb.inline !== undefined) {
+      return extractBodyFieldNames(rb.inline);
+    }
+    if (rb.file !== undefined) {
+      try {
+        return extractBodyFieldNames(readFileSync(String(rb.file), 'utf8'));
+      } catch {
+        return [];
+      }
+    }
+
+    // Multipart form — part names are the body "fields". Truthiness mirrors
+    // the backends' native-multipart detection (form_fields must be non-null).
+    if (rb.form_fields || rb.form_files) {
+      const names = new Set<string>();
+      for (const key of Object.keys(rb.form_fields ?? {})) names.add(key);
+      for (const key of Object.keys(rb.form_files ?? {})) names.add(key);
+      return [...names];
+    }
+
+    // Plain object body (set/mutated by a pre-script)
+    return Object.keys(body as Record<string, unknown>);
+  }
+
+  if (typeof body === 'string') {
+    const trimmed = body.trim();
+    if (!trimmed) return [];
+
+    // JSON string body (JSON.stringify'd in a pre-script)
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return Object.keys(parsed as Record<string, unknown>);
+      }
+      return []; // JSON array / primitive — no named top-level fields
+    } catch {
+      // Not JSON — fall through to urlencoded form detection
+    }
+
+    // Form-urlencoded string body
+    if (trimmed.includes('=')) {
+      try {
+        return [...new Set(new URLSearchParams(trimmed).keys())];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+
+  // Arrays, numbers, booleans — no named fields
+  return [];
+}

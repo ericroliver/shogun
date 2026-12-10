@@ -96,6 +96,23 @@ export function joinRunResultsToTests(
       status: result.status,
       assertionsPassed: result.status === 'passed',
     };
+
+    // Runtime request-body field tracking (#148): merge the fields the test
+    // ACTUALLY sent (final body, captured post pre-script) into the entry's
+    // static field list. Dynamically-built bodies — ctx.request.body assigned
+    // from variables, mutated objects, JSON.stringify'd strings, fixture
+    // files, form parts — now register as covered in the scanner.
+    if (result.sentBodyFields && result.sentBodyFields.length > 0) {
+      test.runtimeBodyFields = [...new Set(result.sentBodyFields)];
+      test.requestBodyFields = [...new Set([...test.requestBodyFields, ...result.sentBodyFields])];
+    }
+
+    // Auxiliary ctx.http.* calls from pre/post scripts — kept per-call; their
+    // fields are attributed to the endpoint each call actually hit (see
+    // collectHttpCallFieldCoverage), never blindly to this test's endpoint.
+    if (result.httpCalls && result.httpCalls.length > 0) {
+      test.httpCalls = result.httpCalls;
+    }
   }
 }
 

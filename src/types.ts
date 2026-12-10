@@ -523,6 +523,23 @@ export interface TestResult {
     totalRows: number;
   };
 
+  // Runtime request-body field tracking (coverage — task #148)
+  /**
+   * Top-level field names of the request body this test ACTUALLY sent —
+   * captured at execution time from the FINAL resolved body (after pre-script
+   * mutations), so dynamically-built bodies register in the coverage scanner.
+   * Populated for every HTTP test with a resolvable body — passed or failed.
+   * Field names only — raw body values are never persisted.
+   */
+  sentBodyFields?: string[];
+  /**
+   * Auxiliary HTTP calls made from this test's pre/post scripts via ctx.http.*
+   * Each call records the field names of the body it sent (raw bodies are
+   * never persisted). The coverage scanner attributes these to the spec
+   * endpoint each call actually hit — not to this test's own endpoint.
+   */
+  httpCalls?: Array<{ method: string; path: string; fields: string[] }>;
+
   // Agent test diagnostics (present only for type: agent tests)
   /** Raw target agent HTTP response (on failure or verbose) */
   agentResponse?: ShogunResponse;

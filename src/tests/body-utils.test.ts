@@ -4,8 +4,11 @@
  */
 
 import { test, describe } from 'node:test';
+import * as os from 'node:os';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import assert from 'node:assert/strict';
-import { resolveRequestBody, isFormEncodedContentType, buildFormEncodedBody } from '../body-utils.js';
+import { resolveRequestBody, isFormEncodedContentType, buildFormEncodedBody, extractBodyFieldNames } from '../body-utils.js';
 
 describe('resolveRequestBody', () => {
   test('unwraps { inline: ... } to the inline value', () => {
@@ -171,3 +174,98 @@ describe('buildFormEncodedBody', () => {
     assert.strictEqual(result, 'count=0');
   });
 });
+
+// ---------------------------------------------------------------------------
+// extractBodyFieldNames — runtime request-body field tracking (#148)
+// ---------------------------------------------------------------------------
+
+describe('extractBodyFieldNames()', () => {
+  test('returns [] for null and undefined', () => {
+    assert.deepStrictEqual(extractBodyFieldNames(null), []);
+    assert.deepStrictEqual(extractBodyFieldNames(undefined), []);
+  });
+
+  test('returns top-level keys of a plain object body', () => {
+    const result = extractBodyFieldNames({ name: 'x', nested: { deep: 1 } });
+    assert.deepStrictEqual(result, ['name', 'nested']);
+  });
+
+  test('unwraps { inline: {...} } wrapper to the inline object keys', () => {
+    const result = extractBodyFieldNames({ inline: { alpha: 1, beta: 2 } });
+    assert.deepStrictEqual(result, ['alpha', 'beta']);
+  });
+
+  test('unwraps { inline: <array> } to [] — arrays have no named fields', () => {
+    const result = extractBodyFieldNames({ inline: [1, 2, 3] });
+    assert.deepStrictEqual(result, []);
+  });
+
+  test('reads { file } fixture contents and returns its object keys', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shogun-body-fields-'));
+    const fixture = path.join(dir, 'fixture.json');
+    fs.writeFileSync(fixture, JSON.stringify({ first: 'a', second: 'b' }), 'utf8');
+    try {
+      const result = extractBodyFieldNames({ file: fixture });
+      assert.deepStrictEqual(result, ['first', 'second']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('returns [] for { file } pointing at a missing file', () => {
+    const result = extractBodyFieldNames({ file: '/nonexistent/does-not-exist.json' });
+    assert.deepStrictEqual(result, []);
+  });
+
+  test('returns form part names for multipart { form_fields, form_files }', () => {
+    const result = extractBodyFieldNames({
+      form_fields: { title: 'x', note: 'y' },
+      form_files: { upload: { path: '/tmp/f.bin' } },
+    });
+    assert.deepStrictEqual(sortFields(result), ['note', 'title', 'upload']);
+  });
+
+  test('treats falsy form_fields as a plain object (mirrors backend detection)', () => {
+    // form_fields: null is NOT native multipart in the backends — the body
+    // is JSON.stringify'd as-is, so its key IS a sent field.
+    const result = extractBodyFieldNames({ form_fields: null });
+    assert.deepStrictEqual(result, ['form_fields']);
+  });
+
+  test('parses a JSON string body to its object keys', () => {
+    const result = extractBodyFieldNames(JSON.stringify({ name: 'a', tags: [1, 2] }));
+    assert.deepStrictEqual(result, ['name', 'tags']);
+  });
+
+  test('returns [] for a JSON string holding an array or primitive', () => {
+    assert.deepStrictEqual(extractBodyFieldNames('[1, 2, 3]'), []);
+    assert.deepStrictEqual(extractBodyFieldNames('42'), []);
+    assert.deepStrictEqual(extractBodyFieldNames('true'), []);
+  });
+
+  test('parses urlencoded string bodies to param names', () => {
+    const result = extractBodyFieldNames('alpha=1&beta=2&alpha=3');
+    assert.deepStrictEqual(result, ['alpha', 'beta']);
+  });
+
+  test('returns [] for unparseable string bodies', () => {
+    assert.deepStrictEqual(extractBodyFieldNames('not-json-no-equals'), []);
+    assert.deepStrictEqual(extractBodyFieldNames(''), []);
+    assert.deepStrictEqual(extractBodyFieldNames('   '), []);
+  });
+
+  test('returns [] for numbers and booleans', () => {
+    assert.deepStrictEqual(extractBodyFieldNames(42), []);
+    assert.deepStrictEqual(extractBodyFieldNames(true), []);
+    assert.deepStrictEqual(extractBodyFieldNames([1, 2]), []);
+  });
+
+  test('preserves field name case (coverage matching lowercases)', () => {
+    const result = extractBodyFieldNames({ Name: 'x', VALUE: 1 });
+    assert.deepStrictEqual(result, ['Name', 'VALUE']);
+  });
+});
+
+function sortFields(fields: string[]): string[] {
+  return [...fields].sort();
+}
