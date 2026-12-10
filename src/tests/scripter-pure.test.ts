@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import {
   serializeContext,
   buildScriptWrapper,
+  buildPlainJsWrapper,
   wrapUserSourceForTranspilation,
 } from '../scripter.js';
 import type { ScriptContext, SerializedContext } from '../scripter.js';
@@ -386,5 +387,29 @@ describe('buildScriptWrapper()', () => {
       // Should still be valid JS: await (async () => { })(); 
       assert.ok(wrapped.startsWith('await (async () => {'));
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Runtime ctx.http.* call capture (#148) — wrapper structure
+// ---------------------------------------------------------------------------
+
+describe('ctx.http call capture wiring (#148)', () => {
+  const ctxData = serializeContext(makeCtx());
+
+  test('buildScriptWrapper records http calls and returns them (both modes)', () => {
+    for (const mode of ['return', 'export'] as const) {
+      const wrapper = buildScriptWrapper('ctx.log("x");', ctxData, {}, mode);
+      // Collector is declared and pushed inside __httpCall
+      assert.ok(wrapper.includes('__httpCalls.push({'), `mode=${mode}: missing __httpCalls.push`);
+      // Result carries the collector back to the host
+      assert.ok(wrapper.includes('httpCalls: __httpCalls'), `mode=${mode}: result missing httpCalls`);
+    }
+  });
+
+  test('buildPlainJsWrapper records http calls and returns them (Bun path)', () => {
+    const wrapper = buildPlainJsWrapper('ctx.log("x");', ctxData, {});
+    assert.ok(wrapper.includes('__httpCalls.push('));
+    assert.ok(wrapper.includes('httpCalls: __httpCalls'));
   });
 });

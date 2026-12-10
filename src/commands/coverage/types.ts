@@ -85,6 +85,12 @@ export interface TestEntry {
   requestBodyFields: string[];      // top-level keys from inline body or fixture file
   requestParams: string[];          // keys from request.params + query string params
 
+  // --- NEW: runtime request-body field tracking (#148; joined from run results via --last-run/--run-id) ---
+  /** Top-level fields of the body this test ACTUALLY sent at runtime (post pre-script). */
+  runtimeBodyFields?: string[];
+  /** Auxiliary ctx.http.* calls from pre/post scripts with their body field names. */
+  httpCalls?: Array<{ method: string; path: string; fields: string[] }>;
+
   // --- NEW: run result (populated only with --last-run, Story 10) ---
   runResult?: TestRunResult;
 

@@ -336,6 +336,7 @@ export function computeParameterCoverage(
 
 export function computeBodyFieldCoverage(
   specEndpoints: SpecEndpoint[],
+  httpCallFieldCoverage?: Map<string, Set<string>>,
 ): EndpointBodyFieldCoverage[] {
   return specEndpoints
     .filter(ep =>
@@ -349,6 +350,14 @@ export function computeBodyFieldCoverage(
         for (const field of test.requestBodyFields) {
           testedFields.add(field.toLowerCase());
         }
+      }
+
+      // Runtime ctx.http.* call fields (#148): credit fields sent by auxiliary
+      // script calls that hit THIS endpoint (attributed via the tiered
+      // matcher — see collectHttpCallFieldCoverage). Raw bodies never enter
+      // the analysis; field names only.
+      for (const field of httpCallFieldCoverage?.get(`${ep.method} ${ep.path}`) ?? []) {
+        testedFields.add(field.toLowerCase());
       }
 
       const fields: BodyFieldCoverageEntry[] = ep.requestBodyFields.map(specField => ({

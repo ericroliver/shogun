@@ -237,4 +237,20 @@ describe('makeFailedResult()', () => {
     const result = makeFailedResult('test', 'file', Date.now(), {}, 'err', []);
     assert.equal(result.httpStatus, undefined);
   });
+
+  test('merges optional extra fields (#148 runtime body-field tracking)', () => {
+    const result = makeFailedResult('test', 'file', Date.now(), {}, 'curl failed: x', [], {
+      sentBodyFields: ['name', 'config'],
+      httpCalls: [{ method: 'POST', path: '/api/setup', fields: ['seed'] }],
+    });
+    assert.deepEqual(result.sentBodyFields, ['name', 'config']);
+    assert.deepEqual(result.httpCalls, [{ method: 'POST', path: '/api/setup', fields: ['seed'] }]);
+    assert.equal(result.status, 'failed');
+  });
+
+  test('extra omitted — shape unchanged (back-compat)', () => {
+    const result = makeFailedResult('test', 'file', Date.now(), {}, 'err', []);
+    assert.equal(result.sentBodyFields, undefined);
+    assert.equal(result.httpCalls, undefined);
+  });
 });

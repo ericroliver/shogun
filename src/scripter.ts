@@ -36,6 +36,13 @@ export interface ScriptRunResult {
   requestMutations?: Partial<ShogunRequest>;
   /** Mutations applied to shared vars (from any script) */
   varMutations?: Record<string, unknown>;
+  /**
+   * HTTP calls made from this script via ctx.http.* — with the body exactly
+   * as the script passed it (pre-serialisation). Runtime request-body field
+   * tracking (#148): the runner extracts field NAMES from these; raw body
+   * values stay in memory and are never persisted to run artifacts.
+   */
+  httpCalls?: Array<{ method: string; path: string; body: unknown }>;
 }
 
 export type SharedVars = Record<string, unknown>;
@@ -206,8 +213,8 @@ export function buildScriptWrapper(
   // - 'return': return statement (works inside AsyncFunction)
   // - 'export': export const (works as ESM module for import())
   const tail = mode === 'return'
-    ? `return {\n    passed: __errorMessage === null,\n    error: __errorMessage ?? undefined,\n    request: ctx.request,\n    vars: ctx.vars,\n    logs: __logs,\n  };`
-    : `export const __result = {\n    passed: __errorMessage === null,\n    error: __errorMessage ?? undefined,\n    request: ctx.request,\n    vars: ctx.vars,\n    logs: __logs,\n  };`;
+    ? `return {\n    passed: __errorMessage === null,\n    error: __errorMessage ?? undefined,\n    request: ctx.request,\n    vars: ctx.vars,\n    logs: __logs,\n    httpCalls: __httpCalls,\n  };`
+    : `export const __result = {\n    passed: __errorMessage === null,\n    error: __errorMessage ?? undefined,\n    request: ctx.request,\n    vars: ctx.vars,\n    logs: __logs,\n    httpCalls: __httpCalls,\n  };`;
 
   return `
 ${sharedScriptDecls}
@@ -217,6 +224,11 @@ ${sharedScriptDecls}
 const __ctxData = ${ctxJson};
 
 const __logs: string[] = [];
+
+// Runtime request-body field tracking (#148): every ctx.http.* call is
+// recorded (method, path, body-as-passed) and returned to the host. The
+// host extracts field names only — raw bodies never leave script memory.
+const __httpCalls: Array<{ method: string; path: string; body: unknown }> = [];
 
 const ctx = {
   env: __ctxData.env as Record<string, string>,
@@ -259,6 +271,7 @@ const ctx = {
 };
 
 async function __httpCall(method: string, path: string, body?: unknown, _opts?: Record<string, unknown>) {
+  __httpCalls.push({ method, path, body });
   const baseUrl = ctx.env.BASE_URL ?? '';
   const url = path.startsWith('http') ? path : baseUrl + path;
   const headers: Record<string, string> = {
@@ -447,6 +460,11 @@ ${sharedScriptDecls}
 var __ctxData = ${ctxJson};
 var __logs = [];
 
+// Runtime request-body field tracking (#148): every ctx.http.* call is
+// recorded (method, path, body-as-passed) and returned to the host. The
+// host extracts field names only — raw bodies never leave script memory.
+var __httpCalls = [];
+
 var ctx = {
   env: __ctxData.env,
   vars: __ctxData.vars,
@@ -478,6 +496,7 @@ var ctx = {
 };
 
 async function __httpCall(method, path, body, _opts) {
+  __httpCalls.push({ method: method, path: path, body: body });
   var baseUrl = (ctx.env && ctx.env.BASE_URL) ? ctx.env.BASE_URL : '';
   var url = path.startsWith('http') ? path : baseUrl + path;
   var headers = {
@@ -635,6 +654,7 @@ return {
   request: ctx.request,
   vars: ctx.vars,
   logs: __logs,
+  httpCalls: __httpCalls,
 };
 `;
 }
@@ -743,6 +763,7 @@ async function runScriptBun(
       logs: result.logs ?? [],
       requestMutations: result.request,
       varMutations: result.vars,
+      httpCalls: Array.isArray(result.httpCalls) ? result.httpCalls : [],
     };
   } catch (err: any) {
     if (process.env.SHOGUN_DEBUG) {
@@ -836,6 +857,7 @@ async function executeScriptViaImport(scriptFile: string): Promise<ScriptRunResu
       logs: result.logs ?? [],
       requestMutations: result.request,
       varMutations: result.vars,
+      httpCalls: Array.isArray(result.httpCalls) ? result.httpCalls : [],
     };
   } catch (err: any) {
     if (process.env.SHOGUN_DEBUG) {

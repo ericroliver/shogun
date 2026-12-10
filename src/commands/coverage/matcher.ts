@@ -324,6 +324,50 @@ export function templateMatchesPath(testPath: string, specPath: string): boolean
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Runtime ctx.http.* call attribution (#148)
+// ---------------------------------------------------------------------------
+
+/**
+ * Attribute ctx.http.* call body fields to the spec endpoint each call
+ * ACTUALLY hit — runtime request-body field tracking (#148).
+ *
+ * Test entries carry `httpCalls` (joined from run results): each call has a
+ * method, a path, and the top-level field names of the body it sent. The
+ * call's path (query string stripped) is matched with the same tiered
+ * algorithm as real tests, so a call to `/api/graph/nodes/{concrete}/deep`
+ * credits `POST /api/graph/nodes/{path}` — never a phantom endpoint.
+ * Unmatched calls are skipped: route-level noise stays with the real test
+ * entries via collectUnregisteredRoutes().
+ *
+ * Returns specKey ("METHOD /path") → set of field names sent to that endpoint.
+ * computeBodyFieldCoverage() merges these into each endpoint's tested-field set.
+ */
+export function collectHttpCallFieldCoverage(
+  testEntries: TestEntry[],
+  specEndpoints: SpecEndpoint[],
+): Map<string, Set<string>> {
+  const coverage = new Map<string, Set<string>>();
+  for (const test of testEntries) {
+    if (!test.httpCalls) continue;
+    for (const call of test.httpCalls) {
+      if (!call.fields || call.fields.length === 0) continue;
+      const qIdx = call.path.indexOf('?');
+      const stripped = qIdx >= 0 ? call.path.slice(0, qIdx) : call.path;
+      const ep = matchTestToSpecEndpoint(call.method, stripped, specEndpoints);
+      if (!ep) continue;
+      const key = `${ep.method} ${ep.path}`;
+      let fields = coverage.get(key);
+      if (!fields) {
+        fields = new Set<string>();
+        coverage.set(key, fields);
+      }
+      for (const field of call.fields) fields.add(field);
+    }
+  }
+  return coverage;
+}
+
 /**
  * Collect tests that matched no spec endpoint — they hit routes absent from
  * the spec (unregistered method+path). These are route-level observations,
