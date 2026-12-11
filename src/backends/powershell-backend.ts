@@ -37,7 +37,7 @@ import type {
 } from '../backend-interface.js';
 
 import { parseSseResponse, isSseContentType, getAssertionBody } from '../sse.js';
-import { resolveRequestBody, isFormEncodedContentType, buildFormEncodedBody } from '../body-utils.js';
+import { resolveRequestBody, isFormEncodedContentType, buildFormEncodedBody, isNoneContentType } from '../body-utils.js';
 
 // ===========================================================================
 // Types
@@ -189,6 +189,9 @@ export function buildPsUrl(req: ShogunRequest): string {
 
 /**
  * Build the headers object, merging defaults, request headers, and optional auth.
+ *
+ * The "none" sentinel (request-level `content_type: none`) suppresses the
+ * default Content-Type entirely — the request carries NO Content-Type.
  */
 export function buildPsHeaders(
   req: ShogunRequest,
@@ -197,7 +200,7 @@ export function buildPsHeaders(
   contentType: string = 'application/json',
 ): Record<string, string> {
   const headers: Record<string, string> = {
-    'Content-Type': contentType,
+    ...(isNoneContentType(contentType) ? {} : { 'Content-Type': contentType }),
     'Accept': 'application/json',
     ...req.headers,
   };

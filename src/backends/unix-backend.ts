@@ -29,7 +29,7 @@ import type {
 import type { BackendExecutor, DependencyCheck } from '../backend-interface.js';
 import { sanitizeName } from '../loader.js';
 import { parseSseResponse, isSseContentType, getAssertionBody } from '../sse.js';
-import { resolveRequestBody, isFormEncodedContentType, buildFormEncodedBody } from '../body-utils.js';
+import { resolveRequestBody, isFormEncodedContentType, buildFormEncodedBody, isNoneContentType } from '../body-utils.js';
 import { redactCurlArgs, redactText, redactUrl } from '../redact.js';
 
 // ===========================================================================
@@ -114,10 +114,11 @@ export interface ExecutorOptions {
   /**
    * Default Content-Type header for requests that don't specify one.
    * Falls back to 'application/json' if not provided.
-   * Sourced from config.defaults.content_type.
+   * Sourced from config.defaults.content_type. The sentinel value "none"
+   * suppresses default Content-Type injection entirely (request-level
+   * `content_type: none`).
    */
-  contentType?: string;
-}
+  contentType?: string;}
 
 /**
  * Execute an HTTP request via curl.
@@ -168,9 +169,13 @@ export async function executeRequest(
   } else if (!hasContentTypeHeader(headers)) {
     // Only apply the default Content-Type when the request (or pre-script)
     // doesn't already define one — never clobber an explicit header.
-    headers['Content-Type'] = effectiveContentType;
+    // The "none" sentinel (request-level content_type: none) suppresses
+    // default injection entirely so the request carries NO Content-Type.
+    if (!isNoneContentType(opts.contentType)) {
+      headers['Content-Type'] = effectiveContentType;
+    }
   }
-
+  const suppressContentType = isNoneContentType(opts.contentType);
   // Auto-inject AUTH_TOKEN as Bearer only when:
   //   1. auto_inject_auth is not explicitly disabled (default: true)
   //   2. AUTH_TOKEN is present in env
@@ -198,6 +203,13 @@ export async function executeRequest(
 
   for (const [k, v] of Object.entries(headers)) {
     curlArgs.push('-H', `${k}: ${v}`);
+  }
+  // "none" sentinel: force curl to OMIT Content-Type entirely. Without this,
+  // curl injects its own default (application/x-www-form-urlencoded) when
+  // sending --data-binary bodies with no CT header present. A -H argument
+  // with an empty value REMOVES the header — including curl's default.
+  if (suppressContentType && !hasContentTypeHeader(headers)) {
+    curlArgs.push('-H', 'Content-Type:');
   }
 
   curlArgs.push(

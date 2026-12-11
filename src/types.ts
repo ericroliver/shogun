@@ -40,7 +40,11 @@ export interface RequestDef {
   path: string;
   headers?: Record<string, string>;
   params?: Record<string, string | number | boolean>;
-  /** Content-Type for this request (optional, overrides config.defaults.content_type) */
+  /**
+   * Content-Type for this request (optional, overrides config.defaults.content_type).
+   * Set to the sentinel "none" to send the request with NO Content-Type
+   * header at all — used to pin server behavior on absent Content-Type.
+   */
   content_type?: string;
   body?: RequestBody;
 }
@@ -352,7 +356,8 @@ export interface ShogunRequest {
   headers: Record<string, string>;
   params: Record<string, string>;
   body?: unknown;
-  /** Content-Type for this request (set from RequestDef or pre-script) */
+  /** Content-Type for this request (set from RequestDef or pre-script).
+   *  The sentinel value "none" suppresses default Content-Type injection. */
   content_type?: string;
 }
 
