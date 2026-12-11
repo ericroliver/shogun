@@ -176,6 +176,21 @@ The only valid statuses are `passed`, `failed`, and `needs_baseline`. There is n
 
 ---
 
+## No Failing Tests — The Law
+
+**No failing tests are acceptable. Ever.**
+
+Issued by the operator as law (2026-12-11):
+
+> "You write the code. You write the tests. It is impossible to be in a state where something other than you broke the tests. The more likely scenario is that you did not follow protocol and did not run your tests. Then when you start another task, the tests are failing from the start and become 'pre-existing.' There is no such thing."
+
+1. **You own the code AND the tests.** Both are your work product. A failure in either one is a failure of yours — never someone else's.
+2. **"Pre-existing failure" is not a category.** A red test you inherit was left red by an agent that skipped protocol — possibly a prior you. The moment you see it, it is yours: investigate it, fix it, and drive the suite to green. Never file it away as "pre-existing instance state."
+3. **Run the tests. Every time.** Before starting any task, confirm the baseline is green. Before any push, PR, handoff, or deploy, confirm your change keeps it green. An untested change is an unfinished change.
+4. **A failing test blocks everything.** No new feature work, no merge, no deploy, no handoff while any test is red. A green suite is the price of admission for every state transition.
+
+---
+
 ## Build & Dev
 
 ```bash
