@@ -75,6 +75,7 @@ export const ShogunConfigSchema = z.object({
   }).optional(),
   spec: z.object({
     path: z.string().min(1),
+    headers: z.record(z.string()).optional(),
   }).optional(),
   connections: z.record(
     z.object({
@@ -951,7 +952,7 @@ export async function fetchSpec(
   // 2. Determine source type
   if (rawSource.startsWith('http://') || rawSource.startsWith('https://')) {
     // Full URL — fetch directly
-    const text = await httpGet(rawSource);
+    const text = await httpGet(rawSource, buildSpecFetchHeaders(config, env));
     return { raw: text, sourceType: 'full-url', resolvedUrl: rawSource };
   }
 
@@ -979,12 +980,42 @@ export async function fetchSpec(
   }
 
   const fullUrl = `${baseUrl}/${rawSource.replace(/^\//, '')}`;
-  const text = await httpGet(fullUrl);
+  const text = await httpGet(fullUrl, buildSpecFetchHeaders(config, env));
   return { raw: text, sourceType: 'relative-url', resolvedUrl: fullUrl };
 }
 
-async function httpGet(url: string): Promise<string> {
-  const res = await fetch(url);
+/**
+ * Build the headers for a remote spec fetch.
+ *
+ * Mirrors the auth wiring of test execution (scripter ctx.http): the
+ * `Authorization` header is derived from env AUTH_TOKEN with the same
+ * Bearer normalization (values already carrying a "Bearer " prefix pass
+ * through unchanged). Any headers configured at spec.headers in
+ * shogun.config.yaml are layered on top and take precedence — this covers
+ * custom auth schemes. Local-file spec sources never go through HTTP at
+ * all, and when neither source is present no headers are added, so
+ * unauthenticated instances see byte-identical requests.
+ */
+export function buildSpecFetchHeaders(config: ShogunConfig, env: EnvVars): Record<string, string> {
+  const headers: Record<string, string> = {};
+
+  const authToken = (env['AUTH_TOKEN'] ?? '').trim();
+  if (authToken) {
+    headers['Authorization'] = authToken.startsWith('Bearer ') ? authToken : `Bearer ${authToken}`;
+  }
+
+  const configHeaders = config.spec?.headers ?? {};
+  for (const [name, value] of Object.entries(configHeaders)) {
+    if (typeof value === 'string' && value.length > 0) {
+      headers[name] = value;
+    }
+  }
+
+  return headers;
+}
+
+async function httpGet(url: string, headers: Record<string, string> = {}): Promise<string> {
+  const res = await fetch(url, { headers });
   if (!res.ok) {
     throw new Error(`Failed to fetch spec from ${url}: HTTP ${res.status} ${res.statusText}`);
   }
