@@ -341,7 +341,18 @@ export async function lint(args: LintArgs): Promise<number> {
     }
 
     for (const { slot, source } of scriptSlots) {
-      const dupes = findDuplicateDeclarations(await transpileInlineScript(source));
+      // Transpile-for-analysis first (#162): a script that fails to
+      // transpile here fails loudly at runtime — mirror it as a finding
+      // instead of silently analyzing raw TS text.
+      const transpiled = await transpileInlineScript(source);
+      if (!transpiled.ok) {
+        errorCount++;
+        console.error(`  ✗ ${file} [${slot}]`);
+        console.error(`    script fails to transpile — will fail at runtime:`);
+        console.error(`    ${transpiled.error}`);
+        continue;
+      }
+      const dupes = findDuplicateDeclarations(transpiled.js);
       if (dupes.length > 0) {
         errorCount++;
         console.error(`  ✗ ${file} [${slot}]`);
@@ -374,7 +385,16 @@ export async function lint(args: LintArgs): Promise<number> {
       for (const slot of ['setup', 'teardown'] as const) {
         const src = parsed?.[slot];
         if (typeof src === 'string' && src.trim()) {
-          const dupes = findDuplicateDeclarations(await transpileInlineScript(src));
+          // Same transpile-for-analysis gate as the test slots above (#162).
+          const transpiled = await transpileInlineScript(src);
+          if (!transpiled.ok) {
+            errorCount++;
+            console.error(`  ✗ ${collectionName}/_collection.yaml [${slot}]`);
+            console.error(`    script fails to transpile — will fail at runtime:`);
+            console.error(`    ${transpiled.error}`);
+            continue;
+          }
+          const dupes = findDuplicateDeclarations(transpiled.js);
           if (dupes.length > 0) {
             errorCount++;
             console.error(`  ✗ ${collectionName}/_collection.yaml [${slot}]`);
@@ -426,7 +446,17 @@ export async function lint(args: LintArgs): Promise<number> {
       const src = parsed?.[slot];
       if (typeof src !== 'string' || !src.trim()) continue;
 
-      const hits = findUnsafePathEncoding(await transpileInlineScript(src));
+      const transpiled = await transpileInlineScript(src);
+      if (!transpiled.ok) {
+        // #162: mirror the runtime's transpile failure as a finding —
+        // Phase 5 used to analyze the raw TS text on this path.
+        errorCount++;
+        console.error(`  ✗ ${file} [${slot}]`);
+        console.error(`    script fails to transpile — will fail at runtime:`);
+        console.error(`    ${transpiled.error}`);
+        continue;
+      }
+      const hits = findUnsafePathEncoding(transpiled.js);
       if (hits.length > 0) {
         errorCount++;
         console.error(`  ✗ ${file} [${slot}]`);

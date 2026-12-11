@@ -79,42 +79,151 @@ function getBunTranspiler(): BunTranspiler | null | undefined {
   return _bunTranspiler;
 }
 
+// ---------------------------------------------------------------------------
+// Lint-only transpile-for-analysis (#162) — mirrors runScriptBun, NO execution
+// ---------------------------------------------------------------------------
+
+/** The Bun.Transpiler subset that transpileWrappedSource() needs. Exposed as
+ *  an interface so unit tests can drive the pathway with an injected
+ *  transpiler (tests run under Node where Bun is absent — #162 kickback:
+ *  tests must exercise the same code the compiled binary executes). */
+export interface InlineScriptTranspiler {
+  transformSync(code: string): string;
+}
+
+/** Result of transpiling an inline script for static analysis.
+ *
+ *  - `ok: true`  → `js` is the user's script transpiled to JavaScript,
+ *    UNWRAPPED back to script-relative depth 0 (types stripped by the same
+ *    transpiler the runtime uses).
+ *  - `ok: false` → the script will FAIL TO TRANSPILE AT RUNTIME with this
+ *    exact message (mirrors runScriptBun's loud failure). Lint reports it
+ *    as a finding — the pre-#162-fix behavior silently fell back to raw
+ *    TypeScript text, blessing scripts the runtime rejects. */
+export type InlineScriptTranspileResult =
+  | { ok: true; js: string }
+  | { ok: false; error: string };
+
+/** Matches the async-IIFE opener of wrapUserSourceForTranspilation() in
+ *  transpiler output. Bun emits `await (async () => {`; typescript's
+ *  transpileModule collapses the space: `await(async () => {`. */
+const WRAPPER_OPEN_RE = /^await\s*\(async\s*\(\)\s*=>\s*\{\r?\n/;
+/** Matches the wrapper's closer (last statement of the transpiled output). */
+const WRAPPER_CLOSE_RE = /\r?\n\}\)\(\);\s*$/;
+
+/** Removes the smallest common leading indent from every line (transpiler
+ *  output re-indents the user's code inside the IIFE: Bun +2, typescript +4;
+ *  scanners want script-relative depth/columns back). */
+function dedentScript(text: string): string {
+  const lines = text.split('\n');
+  let min = Infinity;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const indent = /^[ \t]+/.exec(line);
+    min = Math.min(min, indent ? indent[0].length : 0);
+  }
+  if (!Number.isFinite(min) || min === 0) return text;
+  return lines
+    .map(line => (line.length >= min ? line.slice(min) : line))
+    .join('\n');
+}
+
+/**
+ * Strips the async-IIFE wrapper from transpiler output, restoring the user's
+ * code at script-relative depth 0. Defensive passthrough on unexpected
+ * shapes (types are already stripped — analysis proceeds best-effort).
+ */
+export function unwrapTranspiledWrapper(output: string): string {
+  const open = WRAPPER_OPEN_RE.exec(output);
+  if (!open) return output;
+  let body = output.slice(open[0].length);
+  const close = WRAPPER_CLOSE_RE.exec(body);
+  if (!close) return output;
+  body = body.slice(0, close.index);
+  return dedentScript(body);
+}
+
+/**
+ * Transpiles an inline script for STATIC ANALYSIS ONLY (lint). Nothing is
+ * executed. Pure seam over an injected transpiler — the same function the
+ * runtime runs (runScriptBun step 1) fed the same input:
+ * wrapUserSourceForTranspilation() pre-wraps the source, so the transpiler's
+ * verdict here is EXACTLY the runtime's verdict:
+ *
+ *   - transformSync succeeds → the script transpiles at runtime; `js` holds
+ *     the user's JS (unwrapped) for lint Phase 4/5 analysis.
+ *   - transformSync throws   → the RUNTIME FAILS THE TEST with
+ *     `Failed to transpile script: <msg>`; returned verbatim as
+ *     `{ ok: false }` so lint can mirror it as a finding.
+ *
+ * The pre-wrap is load-bearing: it makes top-level `return`/`await` legal
+ * (the documented early-exit patterns in post-scripts), so those scripts
+ * transpile cleanly here exactly as they do at runtime — they must NOT
+ * produce findings. What remains as throw cases are scripts the runtime
+ * genuinely rejects: redeclarations (enum↔const collisions), imports inside
+ * the IIFE body, and true syntax errors.
+ */
+export function transpileWrappedSource(
+  source: string,
+  transpiler: InlineScriptTranspiler,
+): InlineScriptTranspileResult {
+  const wrapped = wrapUserSourceForTranspilation(source);
+  let output: string;
+  try {
+    output = transpiler.transformSync(wrapped);
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: `Failed to transpile script: ${err?.message || String(err)}`,
+    };
+  }
+  return { ok: true, js: unwrapTranspiledWrapper(output) };
+}
+
 /**
  * Transpile an inline script (TypeScript) to the JavaScript the runtime
  * would execute — for STATIC ANALYSIS ONLY (lint). Nothing is executed.
  *
  * Pathway mirrors the runtime in priority order:
- *   1. Bun.Transpiler (compiled binary / Bun runtime)
+ *   1. Bun.Transpiler (compiled binary / Bun runtime) — the same singleton
+ *      runScriptBun uses, fed the same pre-wrapped source
  *   2. typescript transpileModule (Node dev/test environments) — imported
  *      through a runtime-resolved specifier so bundlers don't statically
  *      fold typescript into compiled binaries (Bun path already covers them)
- *   3. Raw passthrough (plain-JS scripts — nothing to strip)
+ *   3. Raw passthrough when neither is available (plain-JS scripts —
+ *      nothing to strip)
+ *
+ * Never returns raw TypeScript as a silent fallback on transpiler failure:
+ * a script the transpiler rejects would fail loudly at runtime, so lint
+ * gets `{ ok: false }` and reports it instead (#162).
  *
  * Line numbers in the output are script-relative and may shift slightly
  * from the raw source when type-only lines are erased — callers report
  * findings against the transpiled source.
  */
-export async function transpileInlineScript(source: string): Promise<string> {
-  const transpiler = getBunTranspiler();
-  if (transpiler) {
-    try {
-      return transpiler.transformSync(source);
-    } catch {
-      // e.g. top-level `return` (illegal in the transpiler's ESM output).
-      // Fall through to the typescript strip, then passthrough.
-    }
+export async function transpileInlineScript(
+  source: string,
+): Promise<InlineScriptTranspileResult> {
+  const bunTranspiler = getBunTranspiler();
+  if (bunTranspiler) {
+    return transpileWrappedSource(source, bunTranspiler);
   }
   try {
     // Non-literal specifier: keeps typescript out of compiled bundles.
     const spec = 'type' + 'script';
     const ts = (await import(spec)) as typeof import('typescript');
-    return ts.transpileModule(source, {
-      compilerOptions: { target: ts.ScriptTarget.ES2020 },
-    }).outputText;
+    const strip: InlineScriptTranspiler = {
+      transformSync: (code: string) =>
+        ts.transpileModule(code, {
+          compilerOptions: { target: ts.ScriptTarget.ES2020 },
+        }).outputText,
+    };
+    return transpileWrappedSource(source, strip);
   } catch {
-    // typescript not available — passthrough (plain JS needs no strip)
+    // typescript not available and no Bun runtime — passthrough
+    // (plain JS needs no strip).
+    return { ok: true, js: source };
   }
-  return source;
 }
 
 // ---------------------------------------------------------------------------
