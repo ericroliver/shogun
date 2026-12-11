@@ -124,6 +124,12 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
 
   // -------------------------------------------------------------------------
   // Single file mode — run outside collection context
+  //
+  // Deliberately does NOT rewrite the _failures_ collection: targeted
+  // single-test verification must not clobber the failure list recorded by
+  // the last full collection/suite run (a passing probe would otherwise wipe
+  // the other recorded failures).  Failing single-file runs are exempt too —
+  // the operator just watched the failure; no bookkeeping needed.
   // -------------------------------------------------------------------------
 
   if (opts.file) {
@@ -302,7 +308,9 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
 
   printSummary(summary);
 
-  // Auto-update the _failures_ collection on every run.
+  // Auto-update the _failures_ collection on every collection / suite /
+  // discovered-collections run.  Single-file runs return earlier (see the
+  // opts.file block above) and are deliberately exempt.
   // A run with failures rewrites the order list with the failing tests.
   // A clean run clears the list so stale failures don't linger and mislead
   // agents/humans into re-investigating tests that now pass.
@@ -1553,7 +1561,10 @@ async function runSingleFile(
  * (or the equivalent path under `cwd`) so that its `order` list contains only
  * the cross-collection references for tests that failed in this run.
  *
- * Called on every run. A run with failures rewrites the order list with the
+ * Called at the end of every collection / suite / discovered-collections
+ * run — NOT on single-file runs (`shogun run --file` returns before this
+ * fires; deliberate exemption so targeted verification doesn't clobber the
+ * list).  A run with failures rewrites the order list with the
  * failing tests; a clean run writes an explicit empty list (`order: []`) so
  * stale failures don't linger and mislead agents/humans into re-investigating
  * tests that now pass — and so the file remains schema-valid for lint
@@ -1595,8 +1606,10 @@ export function updateFailuresCollection(
 #
 # Auto-managed by the shogun runner.
 #
-# After any run, shogun rewrites the \`order\` list below with the
-# collection/test references of every test that failed in that run.  Re-running
+# After any collection or suite run, shogun rewrites the \`order\` list below
+# with the collection/test references of every test that failed in that run.
+# Single-file runs (\`shogun run --file\`) never rewrite this list — targeted
+# verification must not clobber the recorded failures.  Re-running
 # this collection with:
 #
 #   shogun run --collection _failures_
@@ -1605,7 +1618,9 @@ export function updateFailuresCollection(
 # without having to remember which ones they were.
 #
 # A clean run (zero failures) clears the list so stale failures don't linger
-# and mislead agents/humans into re-investigating tests that now pass.
+# and mislead agents/humans into re-investigating tests that now pass.  The
+# rewrite is last-writer-wins: the \`Last updated\` timestamp below identifies
+# which run performed the most recent rewrite.
 #
 # Tests with \`dependsOn\` declared will have their dependencies automatically
 # satisfied when re-run — even from this failures collection.

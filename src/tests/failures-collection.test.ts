@@ -226,3 +226,31 @@ describe('loadCollection() — legacy order: null files', () => {
   });
 
 });
+
+// ---------------------------------------------------------------------------
+// updateFailuresCollection — generated header documents run scope
+// ---------------------------------------------------------------------------
+
+describe('updateFailuresCollection() — generated header documents run scope', () => {
+
+  test('header says collection/suite runs rewrite; single-file runs exempt', () => {
+    const cwd = makeCwd();
+    try {
+      updateFailuresCollection([makeResult(cwd, 'agents', 'get-agents', 'failed')], config, cwd);
+      const raw = readFileSync(join(cwd, 'tests', 'collections', '_failures_', '_collection.yaml'), 'utf8');
+
+      // Docs regression (TinyTask #172): the header claimed "After any run",
+      // but single-file runs never rewrite the list — the early return in
+      // runTests' opts.file path predates this feature and is deliberate
+      // (targeted verification must not clobber the recorded failures).
+      assert.doesNotMatch(raw, /After any run/);
+      assert.match(raw, /After any collection or suite run/);
+      assert.match(raw, /shogun run --file/);
+      // Forensics aid: the timestamp identifies the run that last rewrote.
+      assert.match(raw, /Last updated:/);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+});
