@@ -606,6 +606,12 @@ export interface SpecConfig {
    * Example: "swagger/v1/swagger.json"
    */
   path: string;
+  /**
+   * Extra headers to send when the spec source is fetched remotely
+   * (e.g. custom auth schemes beyond AUTH_TOKEN).
+   * These take precedence over the Authorization derived from AUTH_TOKEN.
+   */
+  headers?: Record<string, string>;
 }
 
 // ---------------------------------------------------------------------------
