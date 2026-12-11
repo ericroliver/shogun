@@ -40,7 +40,12 @@ export async function runAssertions(ctx: AssertContext): Promise<AssertionResult
 
   // 1. Status code (pure TS — no backend needed)
   if (ctx.test.response?.status !== undefined) {
-    results.status = ctx.response.status === ctx.test.response.status;
+    const expected = ctx.test.response.status;
+    // Multi-status: `status: [200, 202]` asserts ANY-OF membership;
+    // a bare number keeps exact-equality semantics.
+    results.status = Array.isArray(expected)
+      ? expected.includes(ctx.response.status)
+      : ctx.response.status === expected;
   }
 
   // 2. Shape assertions (jq for Unix, PowerShell for PowerShell)

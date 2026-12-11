@@ -192,11 +192,15 @@ export function computeResponseCodeCoverage(
 ): EndpointResponseCodeCoverage[] {
   return specEndpoints.map(ep => {
     const specCodes = new Set(ep.documentedResponseCodes);
-    const declaredCodes = new Set(
-      ep.tests
-        .filter(t => t.expectedStatus !== undefined)
-        .map(t => String(t.expectedStatus!))
-    );
+    // Credit ALL declared codes — `status: [200, 202]` credits both members
+    // (expectedStatusCodes), not just the scalar first member.
+    const declaredCodes = new Set<string>();
+    for (const t of ep.tests) {
+      const codes = t.expectedStatusCodes?.length
+        ? t.expectedStatusCodes
+        : t.expectedStatus !== undefined ? [t.expectedStatus] : [];
+      for (const code of codes) declaredCodes.add(String(code));
+    }
 
     // Also credit response codes declared via `covers` annotations
     for (const test of ep.tests) {
@@ -217,11 +221,15 @@ export function computeResponseCodeCoverage(
       if (test.runResult && test.runResult.httpStatus > 0) {
         const actualCode = String(test.runResult.httpStatus);
         actualCodes.add(actualCode);
-        // Detect mismatch: test expects X, API returned Y
-        if (test.expectedStatus !== undefined &&
-            String(test.expectedStatus) !== actualCode) {
+        // Detect mismatch: test expects X, API returned Y.
+        // Multi-status: no mismatch when the actual code is ANY declared member.
+        const expectedCodes = test.expectedStatusCodes?.length
+          ? test.expectedStatusCodes
+          : test.expectedStatus !== undefined ? [test.expectedStatus] : [];
+        if (expectedCodes.length > 0 &&
+            !expectedCodes.map(String).includes(actualCode)) {
           mismatches.push({
-            expected: String(test.expectedStatus),
+            expected: expectedCodes.map(String).join('/'),
             actual: actualCode,
           });
         }

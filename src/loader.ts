@@ -284,7 +284,10 @@ const RequestDefSchema = z.object({
 );
 
 const ResponseDefSchema = z.object({
-  status: z.number().int().min(100).max(599).optional(),
+  status: z.union([
+    z.number().int().min(100).max(599),
+    z.array(z.number().int().min(100).max(599)).min(1),
+  ]).optional(),
   snapshot: z.boolean().optional(),
   ignore_fields: z.array(z.string()).optional(),
   shape: z.array(z.string()).optional(),
