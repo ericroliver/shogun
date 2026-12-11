@@ -45,6 +45,24 @@ export function isFormEncodedContentType(contentType: string): boolean {
 }
 
 /**
+ * The sentinel value expressing "send NO Content-Type header".
+ *
+ * Setting `content_type: none` on a request definition suppresses the
+ * default Content-Type injection, so the request goes out with the header
+ * absent entirely. Equivalent ctx.http form: pass
+ * `{ headers: { 'Content-Type': 'none' } }` in the opts object.
+ */
+export const CONTENT_TYPE_NONE_SENTINEL = 'none';
+
+/**
+ * True when a Content-Type value is the explicit "omit the header"
+ * sentinel (case-insensitive, whitespace-tolerant).
+ */
+export function isNoneContentType(value: string | undefined | null): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === CONTENT_TYPE_NONE_SENTINEL;
+}
+
+/**
  * Build a URL-encoded form body string from an object, skipping null/undefined values.
  *
  * Fields with null or undefined values are OMITTED from the output. This is

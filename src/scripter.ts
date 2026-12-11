@@ -131,6 +131,9 @@ export interface ScriptContext {
    * Default Content-Type header for http calls made from pre/post scripts.
    * Falls back to 'application/json' if not provided.
    * Sourced from config.defaults.content_type.
+   * To send NO Content-Type on a ctx.http call, pass
+   * `{ headers: { 'Content-Type': 'none' } }` in the opts — the sentinel
+   * value is stripped before the request goes out.
    */
   defaultContentType?: string;
   /** SQL test context — only populated for type: sql tests */
@@ -326,7 +329,16 @@ async function __httpCall(method: string, path: string, body?: unknown, _opts?: 
       if (v !== undefined && v !== null) headers[k] = String(v);
     }
   }
-
+  // "none" sentinel in opts.headers: caller explicitly requests NO
+  // Content-Type header (e.g. to pin absent-CT server behavior).
+  // Strip it after the merge so the request carries no Content-Type at all.
+  let __ctSuppressed = false;
+  for (const k of Object.keys(headers)) {
+    if (k.trim().toLowerCase() === 'content-type' && String(headers[k]).trim().toLowerCase() === 'none') {
+      delete headers[k];
+      __ctSuppressed = true;
+    }
+  }
   // Always log the outgoing request so failures show full context
   ctx.log(\`\${method} \${url}\`);
 
@@ -388,7 +400,9 @@ async function __httpCall(method: string, path: string, body?: unknown, _opts?: 
   const res = await fetch(url, {
     method,
     headers,
-    body: _bodyToSend,
+    // fetch() auto-injects "text/plain;charset=UTF-8" for string bodies —
+    // wrap in an empty-type Blob so the absent-CT sentinel stays absent.
+    body: __ctSuppressed && typeof _bodyToSend === 'string' ? new Blob([_bodyToSend]) : _bodyToSend,
   });
   return __processFetchResponse(res, ctx);
 }
@@ -552,6 +566,18 @@ async function __httpCall(method, path, body, _opts) {
       }
     }
   }
+  // "none" sentinel in opts.headers: caller explicitly requests NO
+  // Content-Type header (e.g. to pin absent-CT server behavior).
+  // Strip it after the merge so the request carries no Content-Type at all.
+  var _ctKeys = Object.keys(headers);
+  var _ctSuppressed = false;
+  for (var _ci = 0; _ci < _ctKeys.length; _ci++) {
+    var _ck = _ctKeys[_ci];
+    if (_ck.trim().toLowerCase() === 'content-type' && String(headers[_ck]).trim().toLowerCase() === 'none') {
+      delete headers[_ck];
+      _ctSuppressed = true;
+    }
+  }
 
   ctx.log(method + ' ' + url);
 
@@ -618,7 +644,9 @@ async function __httpCall(method, path, body, _opts) {
   var res = await fetch(url, {
     method: method,
     headers: headers,
-    body: _bodyToSend,
+    // fetch() auto-injects "text/plain;charset=UTF-8" for string bodies —
+    // wrap in an empty-type Blob so the absent-CT sentinel stays absent.
+    body: _ctSuppressed && typeof _bodyToSend === 'string' ? new Blob([_bodyToSend]) : _bodyToSend,
   });
   return __processResponse(res, ctx);
 }

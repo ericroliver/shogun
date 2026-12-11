@@ -515,6 +515,19 @@ post: |
   ctx.log(`Found ${ctx.response.body.total} agents`);
 ```
 
+**Content-Type handling:** requests that don't set a Content-Type header get the default one injected (`config.defaults.content_type`, falling back to `application/json`). To send a body-carrying request with **no Content-Type at all**, set the sentinel on the request block:
+
+```yaml
+request:
+  method: POST
+  path: /api/workspace/meta
+  content_type: none        # suppresses Content-Type entirely
+  body:
+    inline: { "protected": true }
+```
+
+Explicit headers always win: an explicit `Content-Type` header (or one set by a pre-script) is sent as-is; the sentinel only suppresses the *default* injection.
+
 ### Dependencies
 
 Tests can declare dependencies — a test won't run until its dependencies pass:
@@ -825,6 +838,11 @@ ctx.log(msg)             // write to stdout and run log
 await ctx.http.get('/api/something')
 await ctx.http.post('/api/agents', { name: 'test' })
 await ctx.http.delete('/api/agents/test')
+
+// ctx.http sends Content-Type: application/json by default. To send a call
+// with NO Content-Type header (e.g. pinning server behavior on absent CT),
+// pass the sentinel in opts headers:
+await ctx.http.post('/api/workspace/meta', { protected: true }, { headers: { 'Content-Type': 'none' } })
 
 // Shared helpers from scripts/
 ctx.scripts.auth.getBearerToken(ctx.env)
