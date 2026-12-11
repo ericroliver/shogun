@@ -189,6 +189,17 @@ Issued by the operator as law (2026-12-11):
 3. **Run the tests. Every time.** Before starting any task, confirm the baseline is green. Before any push, PR, handoff, or deploy, confirm your change keeps it green. An untested change is an unfinished change.
 4. **A failing test blocks everything.** No new feature work, no merge, no deploy, no handoff while any test is red. A green suite is the price of admission for every state transition.
 
+## Complete a Task → Bump + Deploy (Standing Rule)
+
+Issued by the operator (2026-12-11):
+
+> "When you complete a task then you should bump the version and deploy so it can be tested."
+
+1. **A merged PR is not the finish line.** The tester (enigma-shield) verifies against the **deployed** binaries, not the repo. Work that sits on `main` undeployed is untestable.
+2. **When you complete a task** (fix, feature, docs affecting shipped output — anything merged to `main`): increment the revision in `package.json` (minor/major only when told), merge the bump via PR per Git discipline, and run `local-deploy.sh` to push fresh builds to all lab targets.
+3. **Deploy before the handoff, not after.** Move the TinyTask to `ready-for-testing` only once the fix is live on the lab. The handoff comment names the deployed version.
+4. **Verify the deploy** (version string + md5 vs fresh builds on reachable targets) before reporting done. A host that is down gets a blocked task, not silence.
+
 ---
 
 ## Build & Dev
