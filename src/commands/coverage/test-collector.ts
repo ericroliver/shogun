@@ -73,8 +73,20 @@ export async function collectTestEntries(
 
       // --- Response assertion metadata ---
       const response = p['response'] as Record<string, unknown> | undefined;
+      const rawStatus = response?.['status'];
+      const statusIsNumber = typeof rawStatus === 'number';
+      const statusIsNumberArray =
+        Array.isArray(rawStatus) &&
+        rawStatus.length > 0 &&
+        rawStatus.every(n => typeof n === 'number');
+      // Multi-status (`status: [200, 202]`): scalar consumers keep the FIRST member;
+      // expectedStatusCodes carries ALL members for response-code coverage credit.
       const expectedStatus =
-        response && typeof response['status'] === 'number' ? response['status'] : undefined;
+        statusIsNumber ? (rawStatus as number) :
+        statusIsNumberArray ? (rawStatus as number[])[0]! : undefined;
+      const expectedStatusCodes =
+        statusIsNumber ? [rawStatus as number] :
+        statusIsNumberArray ? [...(rawStatus as number[])] : [];
       const rawShape = response?.['shape'];
       const shapeAssertions = Array.isArray(rawShape) ? (rawShape as string[]) : [];
       const snapshotEnabled = response?.['snapshot'] === true;
@@ -126,6 +138,7 @@ export async function collectTestEntries(
         method: rawMethod.toUpperCase(),
         tags,
         expectedStatus,
+        expectedStatusCodes,
         shapeAssertions,
         snapshotEnabled,
         postScriptAssertCount,

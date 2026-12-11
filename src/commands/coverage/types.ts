@@ -74,7 +74,9 @@ export interface TestEntry {
   matchedSpecKey?: string; // "GET /api/graph/nodes" — set after matching
 
   // --- NEW: response assertion metadata ---
-  expectedStatus?: number;          // response.status from YAML
+  expectedStatus?: number;          // response.status from YAML (first member when an array)
+  /** ALL declared status codes — `status: [200, 202]` credits both. Empty when none declared. */
+  expectedStatusCodes: number[];
   shapeAssertions: string[];        // response.shape[] entries (may be empty)
   snapshotEnabled: boolean;         // response.snapshot === true
   postScriptAssertCount: number;    // heuristic: count of `assert(` in post script body

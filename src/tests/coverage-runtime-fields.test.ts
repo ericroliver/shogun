@@ -29,13 +29,14 @@ import type { RunSummary, TestResult } from '../types.js';
 // ---------------------------------------------------------------------------
 
 function makeTestEntry(overrides: Partial<TestEntry> = {}): TestEntry {
-  return {
+  const base: TestEntry = {
     name: 'create-thing-dynamic',
     file: 'tests/collections/things/create-thing-dynamic.yaml',
     collection: 'things',
     staticPath: '/api/things',
     method: 'POST',
     tags: [],
+    expectedStatusCodes: [],
     shapeAssertions: [],
     snapshotEnabled: false,
     postScriptAssertCount: 0,
@@ -43,8 +44,8 @@ function makeTestEntry(overrides: Partial<TestEntry> = {}): TestEntry {
     hasPostScript: false,
     requestBodyFields: [],   // dynamic body — invisible to the static scanner
     requestParams: [],
-    ...overrides,
   };
+  return Object.assign(base, overrides);
 }
 
 function makeSpecEndpoint(

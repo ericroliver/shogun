@@ -218,8 +218,14 @@ export interface EvaluationAssertionResult {
 }
 
 export interface ResponseDef {
-  /** Expected HTTP status code */
-  status?: number;
+  /**
+   * Expected HTTP status code — a single code (`status: 200`) or an array of
+   * acceptable codes (`status: [200, 202]`). An array asserts ANY-OF membership:
+   * the test passes when the actual status is any listed code. Use arrays for
+   * endpoints whose contract legitimately allows multiple success codes
+   * (e.g. sync 200 vs async 202).
+   */
+  status?: number | number[];
   /** Enable snapshot baseline diff */
   snapshot?: boolean;
   /** jq paths to strip before snapshot diff (merged with global config) */

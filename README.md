@@ -499,6 +499,8 @@ request:
 
 response:
   status: 200                        # Assert HTTP status code
+  # OR multiple acceptable codes (any-of membership):
+  # status: [200, 202]                # e.g. sync 200 vs async 202 — passes on either
   snapshot: true                     # Diff against expected/ baseline
   ignore_fields:                     # Strip these jq paths before diffing
     - "**.id"
