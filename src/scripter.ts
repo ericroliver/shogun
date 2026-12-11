@@ -79,6 +79,44 @@ function getBunTranspiler(): BunTranspiler | null | undefined {
   return _bunTranspiler;
 }
 
+/**
+ * Transpile an inline script (TypeScript) to the JavaScript the runtime
+ * would execute — for STATIC ANALYSIS ONLY (lint). Nothing is executed.
+ *
+ * Pathway mirrors the runtime in priority order:
+ *   1. Bun.Transpiler (compiled binary / Bun runtime)
+ *   2. typescript transpileModule (Node dev/test environments) — imported
+ *      through a runtime-resolved specifier so bundlers don't statically
+ *      fold typescript into compiled binaries (Bun path already covers them)
+ *   3. Raw passthrough (plain-JS scripts — nothing to strip)
+ *
+ * Line numbers in the output are script-relative and may shift slightly
+ * from the raw source when type-only lines are erased — callers report
+ * findings against the transpiled source.
+ */
+export async function transpileInlineScript(source: string): Promise<string> {
+  const transpiler = getBunTranspiler();
+  if (transpiler) {
+    try {
+      return transpiler.transformSync(source);
+    } catch {
+      // e.g. top-level `return` (illegal in the transpiler's ESM output).
+      // Fall through to the typescript strip, then passthrough.
+    }
+  }
+  try {
+    // Non-literal specifier: keeps typescript out of compiled bundles.
+    const spec = 'type' + 'script';
+    const ts = (await import(spec)) as typeof import('typescript');
+    return ts.transpileModule(source, {
+      compilerOptions: { target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+  } catch {
+    // typescript not available — passthrough (plain JS needs no strip)
+  }
+  return source;
+}
+
 // ---------------------------------------------------------------------------
 // Context serialization
 // ---------------------------------------------------------------------------

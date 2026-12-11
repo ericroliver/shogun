@@ -16,6 +16,7 @@ import {
   loadConfig, loadTestFile, loadCollection, loadSetupFixture,
   buildDependencyOrder, resolveTestRef,
 } from '../loader.js';
+import { transpileInlineScript } from '../scripter.js';
 
 export interface LintArgs {
   file?: string;
@@ -340,7 +341,7 @@ export async function lint(args: LintArgs): Promise<number> {
     }
 
     for (const { slot, source } of scriptSlots) {
-      const dupes = findDuplicateDeclarations(source);
+      const dupes = findDuplicateDeclarations(await transpileInlineScript(source));
       if (dupes.length > 0) {
         errorCount++;
         console.error(`  ✗ ${file} [${slot}]`);
@@ -373,7 +374,7 @@ export async function lint(args: LintArgs): Promise<number> {
       for (const slot of ['setup', 'teardown'] as const) {
         const src = parsed?.[slot];
         if (typeof src === 'string' && src.trim()) {
-          const dupes = findDuplicateDeclarations(src);
+          const dupes = findDuplicateDeclarations(await transpileInlineScript(src));
           if (dupes.length > 0) {
             errorCount++;
             console.error(`  ✗ ${collectionName}/_collection.yaml [${slot}]`);
@@ -425,7 +426,7 @@ export async function lint(args: LintArgs): Promise<number> {
       const src = parsed?.[slot];
       if (typeof src !== 'string' || !src.trim()) continue;
 
-      const hits = findUnsafePathEncoding(src);
+      const hits = findUnsafePathEncoding(await transpileInlineScript(src));
       if (hits.length > 0) {
         errorCount++;
         console.error(`  ✗ ${file} [${slot}]`);
