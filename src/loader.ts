@@ -353,6 +353,10 @@ export const TestDefinitionSchema = z.object({
   description: z.string().optional(),
   collection: z.string().optional(),
   tags: z.array(z.string()).optional(),
+  // #175: per-test request timeout (seconds) — plumbed through
+  // resolveRequestTimeout() in runner.ts, overriding env TIMEOUT /
+  // config.defaults.timeout. Silently stripped before (unknown key).
+  timeout: z.number().positive().optional(),
   dependsOn: z.array(z.string()).optional(),
   env: z.record(z.string()).optional(),
   pre: z.string().optional(),
@@ -419,6 +423,8 @@ const CollectionDefSchema = z.object({
   // treated as "absent" (directory-scan fallback).
   order: z.array(z.string()).optional().nullable(),
   tags: z.array(z.string()).optional(),
+  // #175: default request timeout (seconds) for this collection's tests.
+  timeout: z.number().positive().optional(),
   setup_fixtures: z.array(z.string()).optional(),
   setup: z.string().optional(),
   teardown: z.string().optional(),

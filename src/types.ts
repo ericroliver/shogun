@@ -250,6 +250,13 @@ export interface TestDefinition {
   collection?: string;
   tags?: string[];
   /**
+   * Per-test request timeout in seconds (#175). Wins over the collection
+   * `timeout:` default, env TIMEOUT, and config.defaults.timeout.
+   * HTTP tests: curl --max-time. SQL tests: per-batch default when
+   * sql.timeout is absent. Agent tests: the agent endpoint request.
+   */
+  timeout?: number;
+  /**
    * Ordered list of test IDs this test depends on.
    * Format: "collection/test-name" (cross-collection) or "test-name" (same collection).
    * The runner will execute all deps — and their collection setups — before this test.
@@ -284,6 +291,11 @@ export interface CollectionDefinition {
   description?: string;
   order?: string[];
   tags?: string[];
+  /**
+   * Default per-test request timeout (seconds) for tests in this
+   * collection (#175). Each test's own `timeout:` still wins.
+   */
+  timeout?: number;
   /**
    * Named setup fixtures to run before this collection's own setup: script.
    * References fixture names in tests/setup-fixtures/ (without .yaml extension).
