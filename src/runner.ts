@@ -36,7 +36,7 @@ import type {
   TestDefinition, SqlConnectionConfig, SqlScriptContext,
   AgentTestConfig, AgentExpectedDef, AgentEvaluateConfig, EvaluatorResponse,
   EvaluationAssertionResult,
-  CollectionSnapshotConfig,
+  CollectionSnapshotConfig, CollectionDefinition,
 } from './types.js';
 import { buildEvaluationPrompt, parseEvaluatorResponse, validateCriteriaCorrespondence } from './agent-evaluator.js';
 import { resolveEvaluationConfig } from './loader.js';
@@ -258,10 +258,19 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
         ? canonicalId.slice(0, canonicalId.indexOf('/'))
         : collectionName;
 
+      // #175: collection `timeout:` default comes from the collection the test
+      // FILE lives in (actualCollection) — the looped collection in the common
+      // case (definition already loaded); cross-collection refs (_failures_/
+      // _debug_ order lists) load the home collection's _collection.yaml.
+      const collectionTimeout = actualCollection === collectionName
+        ? definition.timeout
+        : loadCollectionTimeout(actualCollection, sharedOpts);
+
       // Run dependsOn chain first (session-deduped)
       const depResult = await resolveDependencies(
         canonicalId,
         actualCollection,
+        collectionTimeout,
         sharedOpts,
       );
 
@@ -283,6 +292,7 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
           ...sharedOpts,
           env: { ...env, ...(test.env ?? {}) },
           collectionName: actualCollection,
+          collectionTimeout,
         });
 
         // Register in session
@@ -611,6 +621,8 @@ async function ensureCollectionTeardown(
 async function resolveDependencies(
   targetCanonicalId: string,
   ownerCollection: string,
+  /** #175: `timeout:` default of the owner collection — applies to same-collection deps */
+  ownerCollectionTimeout: number | undefined,
   opts: SharedRunOpts,
 ): Promise<{ failedDep: string | null }> {
   let depOrder: string[];
@@ -636,9 +648,12 @@ async function resolveDependencies(
     const depTestName = depId.slice(depId.indexOf('/') + 1);
     const depFile = join(opts.collectionsDir, depCollection, `${depTestName}.yaml`);
 
+    // #175: hoisted above the cross-collection branch so the dep collection's
+    // `timeout:` default stays in scope below (undefined for same-collection deps).
+    let depDefinition: CollectionDefinition | undefined;
+
     if (depCollection !== ownerCollection) {
       // Load and setup the dep's collection
-      let depDefinition;
       try {
         const loaded = loadCollection(depCollection, opts.config, opts.cwd);
         depDefinition = loaded.definition;
@@ -659,10 +674,18 @@ async function resolveDependencies(
     const depDisplay = getTestDisplayInfo(depTest);
     printTestStart(depTest.name, depDisplay.method, depDisplay.path);
 
+    // #175: dep tests resolve their own collection's `timeout:` default —
+    // same-collection deps inherit the owner's, cross-collection deps read
+    // the dep collection's _collection.yaml (depDefinition already loaded).
+    const depCollectionTimeout = depCollection === ownerCollection
+      ? ownerCollectionTimeout
+      : depDefinition?.timeout ?? loadCollectionTimeout(depCollection, opts);
+
     const depResult = await runSingleTest(depTest, depFile, {
       ...opts,
       env: { ...opts.env, ...(depTest.env ?? {}) },
       collectionName: depCollection,
+      collectionTimeout: depCollectionTimeout,
     });
 
     opts.logger.recordTest(depResult, depCollection);
@@ -688,6 +711,59 @@ async function resolveDependencies(
 
 interface SingleTestOpts extends SharedRunOpts {
   collectionName?: string;
+  /**
+   * #175: `timeout:` (seconds) from the _collection.yaml of the collection
+   * the test file lives in — default for tests without their own `timeout:`.
+   */
+  collectionTimeout?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Request timeout resolution (#175)
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve the effective HTTP request timeout (seconds) for one test (#175).
+ * Precedence: test `timeout:` > collection `timeout:` default > env TIMEOUT >
+ * config.defaults.timeout > built-in fallback (10s HTTP, 300s agent).
+ *
+ * Before #175 only env TIMEOUT and config.defaults.timeout reached curl, and
+ * zod silently stripped a test/collection `timeout:` key — accepted, dropped,
+ * never applied. Unparseable/non-positive env/config values fall through to
+ * the next layer instead of poisoning curl --max-time with NaN/0.
+ */
+function resolveRequestTimeout(
+  test: TestDefinition,
+  opts: SingleTestOpts,
+  fallbackSeconds: number,
+): number {
+  if (typeof test.timeout === 'number' && test.timeout > 0) return test.timeout;
+  if (typeof opts.collectionTimeout === 'number' && opts.collectionTimeout > 0) return opts.collectionTimeout;
+  const envSeconds = parseInt(opts.env.TIMEOUT ?? '', 10);
+  if (!Number.isNaN(envSeconds) && envSeconds > 0) return envSeconds;
+  const configSeconds = opts.config.defaults?.timeout;
+  if (typeof configSeconds === 'number' && configSeconds > 0) return configSeconds;
+  return fallbackSeconds;
+}
+
+/**
+ * #175: read a collection's `timeout:` default from its _collection.yaml.
+ * Best-effort — missing/unreadable collection yields undefined (falls back
+ * to env TIMEOUT / config default). Only called on paths that don't already
+ * hold the definition: cross-collection deps, _failures_/_debug_ refs,
+ * and --file mode.
+ */
+function loadCollectionTimeout(
+  collectionName: string | undefined,
+  opts: SharedRunOpts,
+): number | undefined {
+  if (!collectionName) return undefined;
+  try {
+    const { definition } = loadCollection(collectionName, opts.config, opts.cwd);
+    return definition.timeout;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -824,7 +900,9 @@ async function runHttpTest(
       process.stderr.write(`[runner] executeRequest: ${request.method} ${redactUrl(request.url)}\n`);
     }
     response = await executeRequest(request, opts.env, {
-      timeout: parseInt(opts.env.TIMEOUT ?? String(opts.config.defaults?.timeout ?? 10), 10),
+      // #175: test/collection `timeout:` now reaches curl --max-time
+      // (was env TIMEOUT / config.defaults.timeout only).
+      timeout: resolveRequestTimeout(test, opts, 10),
       autoInjectAuth: opts.config.defaults?.auto_inject_auth !== false,
       contentType: request.content_type ?? opts.config.defaults?.content_type,
     });
@@ -1022,7 +1100,15 @@ async function runSqlTest(
   }
 
   // 5. Execute proc or query for each parameter set
-  const timeout = sql.timeout ?? connConfig.timeout ?? opts.config.defaults?.timeout ?? 30;
+  // #175: test `timeout:` seeds the per-batch default when sql.timeout is
+  // absent; collection `timeout:` sits between connection config and the
+  // global default.
+  const timeout = sql.timeout
+    ?? test.timeout
+    ?? connConfig.timeout
+    ?? opts.collectionTimeout
+    ?? opts.config.defaults?.timeout
+    ?? 30;
   let results: SqlExecResult[];
   try {
     if (isQuery) {
@@ -1221,7 +1307,9 @@ export async function runAgentTest(
   let response: ShogunResponse;
   try {
     response = await executeRequest(request, opts.env, {
-      timeout: parseInt(opts.env.TIMEOUT ?? String(opts.config.defaults?.timeout ?? 300), 10),
+      // #175: test/collection `timeout:` now reaches the agent request
+      // (was env TIMEOUT / config.defaults.timeout only).
+      timeout: resolveRequestTimeout(test, opts, 300),
       autoInjectAuth: false,  // explicitly disabled
       contentType: 'application/json',
     });
@@ -1549,7 +1637,9 @@ async function runSingleFile(
   // --file mode: flow --collection (CLI) into baseline capture so snapshots/diffs
   // read-write expected/<collection>/ instead of expected/default/. The test YAML's
   // own `collection:` field remains the fallback (see getExpectedPathFromTest).
-  return runSingleTest(test, file, { ...opts, collectionName: opts.collectionName });
+  // #175: also honor that collection's `timeout:` default, when provided.
+  const collectionTimeout = loadCollectionTimeout(opts.collectionName, opts);
+  return runSingleTest(test, file, { ...opts, collectionName: opts.collectionName, collectionTimeout });
 }
 
 // ---------------------------------------------------------------------------

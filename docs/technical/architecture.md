@@ -151,6 +151,10 @@ tags:
 env:
   AGENT_NAME: test-agent-alpha
 
+# Optional: per-test request timeout in seconds (#175)
+# Wins over collection `timeout:`, env TIMEOUT, and defaults.timeout
+timeout: 30
+
 # Optional: pre-request script (TypeScript)
 # Runs before curl. Can mutate ctx.request and ctx.env.
 pre: |
@@ -212,6 +216,10 @@ order:
   - get-agents
   - create-agent
   - get-agent-by-name
+
+# Optional: default request timeout (seconds) for this collection's tests (#175)
+# Each test's own `timeout:` still wins
+timeout: 30
 
 # Runs once before all tests in this collection
 setup: |
