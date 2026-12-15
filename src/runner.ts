@@ -1256,23 +1256,38 @@ export async function runAgentTest(
     messages.push({ role: 'system', content: agent.parameters.system_prompt });
   }
 
-  let userContent = agent.prompt;
+  if (agent.messages?.length) {
+    // Multi-turn: send the authored conversation as-is, in order.
+    // (Loader rejects context_files alongside messages; system_prompt above
+    // still prepends its system message.)
+    for (const msg of agent.messages) {
+      messages.push({ role: msg.role, content: msg.content });
+    }
+  } else {
+    // Single-turn: prompt becomes the user message, context files appended.
+    if (!agent.prompt) {
+      return makeFailedResult(test.name, file, startMs, {},
+        'Agent test requires agent.prompt or agent.messages', scriptOutput);
+    }
 
-  // Append context file contents to the user message
-  if (agent.parameters?.context_files?.length) {
-    for (const filePath of agent.parameters.context_files) {
-      try {
-        const resolved = resolve(opts.cwd, filePath);
-        const contents = readFileSync(resolved, 'utf8');
-        userContent += `\n\n--- ${filePath} ---\n${contents}`;
-      } catch (err) {
-        return makeFailedResult(test.name, file, startMs, {},
-          `Failed to read context file "${filePath}": ${err}`, scriptOutput);
+    let userContent = agent.prompt;
+
+    // Append context file contents to the user message
+    if (agent.parameters?.context_files?.length) {
+      for (const filePath of agent.parameters.context_files) {
+        try {
+          const resolved = resolve(opts.cwd, filePath);
+          const contents = readFileSync(resolved, 'utf8');
+          userContent += `\n\n--- ${filePath} ---\n${contents}`;
+        } catch (err) {
+          return makeFailedResult(test.name, file, startMs, {},
+            `Failed to read context file "${filePath}": ${err}`, scriptOutput);
+        }
       }
     }
-  }
 
-  messages.push({ role: 'user', content: userContent });
+    messages.push({ role: 'user', content: userContent });
+  }
 
   const requestBody: Record<string, unknown> = {
     model: agent.model,

@@ -122,6 +122,17 @@ export interface SqlScriptContext {
 // ---------------------------------------------------------------------------
 
 /**
+ * A single turn in a multi-turn agent conversation.
+ * Sent as-is in the chat completions request body.
+ */
+export interface AgentMessage {
+  /** Conversation role — standard OpenAI chat roles */
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  /** Message text */
+  content: string;
+}
+
+/**
  * Agent test configuration.
  * Present when `type === 'agent'` on a TestDefinition.
  */
@@ -130,8 +141,19 @@ export interface AgentTestConfig {
   endpoint: string;
   /** Model identifier for the target agent (required) */
   model: string;
-  /** The prompt sent to the target agent (required) */
-  prompt: string;
+  /**
+   * The prompt sent to the target agent — single-turn shortcut.
+   * Required unless `messages` is set (one of the two is required).
+   */
+  prompt?: string;
+  /**
+   * Multi-turn conversation sent to the target agent, in order.
+   * Required unless `prompt` is set (one of the two is required).
+   * `parameters.system_prompt` still prepends a system message;
+   * `parameters.context_files` is not supported with `messages` —
+   * inline context in message content instead.
+   */
+  messages?: AgentMessage[];
   /** Target agent temperature (optional, default 0.7) */
   temperature?: number;
   /** Max tokens for target agent response (optional — omitted from request body if not set) */
