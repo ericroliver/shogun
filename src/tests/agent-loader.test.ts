@@ -436,3 +436,127 @@ evaluate:
     assert.equal(result.evaluate?.model, 'gpt-4o-mini');
   });
 });
+
+// ---------------------------------------------------------------------------
+// loadTestFile — multi-turn agent.messages validation
+// ---------------------------------------------------------------------------
+
+describe('loadTestFile() — agent.messages multi-turn validation', () => {
+  const tmpDir = join(process.cwd(), '.tmp-test-agent-messages');
+
+  before(() => {
+    if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true });
+  });
+
+  after(() => {
+    if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function writeYaml(name: string, agentBlock: string): string {
+    const path = join(tmpDir, name);
+    writeFileSync(path, `
+name: ${name.replace('.yaml', '')}
+type: agent
+agent:
+${agentBlock}
+expected:
+  description: The agent should recover.
+`);
+    return path;
+  }
+
+  test('loads multi-turn messages in order with roles preserved', () => {
+    const path = writeYaml('agent-multi-turn.yaml', `  endpoint: http://localhost:5000/v1/chat/completions
+  model: gpt-4o
+  messages:
+    - role: user
+      content: "Call the get_weather tool for Tokyo."
+    - role: assistant
+      content: '{"tool_call": "get_weather", "city": "Tokyo"}'
+    - role: user
+      content: "Error: unknown tool response. Please recover and answer directly."`);
+    const result = loadTestFile(path, {});
+
+    assert.equal(result.type, 'agent');
+    assert.equal(result.agent?.prompt, undefined);
+    assert.equal(result.agent?.messages?.length, 3);
+    assert.deepEqual(result.agent?.messages?.[0], { role: 'user', content: 'Call the get_weather tool for Tokyo.' });
+    assert.deepEqual(result.agent?.messages?.[1], { role: 'assistant', content: '{"tool_call": "get_weather", "city": "Tokyo"}' });
+    assert.deepEqual(result.agent?.messages?.[2], { role: 'user', content: 'Error: unknown tool response. Please recover and answer directly.' });
+  });
+
+  test('interpolates ${...} tokens in message content', () => {
+    const path = writeYaml('agent-messages-interp.yaml', `  endpoint: http://localhost:5000/v1/chat/completions
+  model: gpt-4o
+  messages:
+    - role: user
+      content: "Query the \${TARGET_HOST} service for status."`);
+    const result = loadTestFile(path, { TARGET_HOST: 'foundry-01' });
+
+    assert.equal(result.agent?.messages?.[0]?.content, 'Query the foundry-01 service for status.');
+  });
+
+  test('rejects prompt and messages together (ambiguous)', () => {
+    const path = writeYaml('agent-both.yaml', `  endpoint: http://localhost:5000/v1/chat/completions
+  model: gpt-4o
+  prompt: Hello
+  messages:
+    - role: user
+      content: Hi there`);
+
+    assert.throws(
+      () => loadTestFile(path, {}),
+      /exactly one of prompt or messages is required/,
+    );
+  });
+
+  test('rejects neither prompt nor messages', () => {
+    const path = writeYaml('agent-neither.yaml', `  endpoint: http://localhost:5000/v1/chat/completions
+  model: gpt-4o`);
+
+    assert.throws(
+      () => loadTestFile(path, {}),
+      /exactly one of prompt or messages is required/,
+    );
+  });
+
+  test('rejects context_files alongside messages', () => {
+    const path = writeYaml('agent-msgs-ctx.yaml', `  endpoint: http://localhost:5000/v1/chat/completions
+  model: gpt-4o
+  messages:
+    - role: user
+      content: Summarize this file.
+  parameters:
+    context_files:
+      - data.txt`);
+
+    assert.throws(
+      () => loadTestFile(path, {}),
+      /context_files is not supported with agent.messages/,
+    );
+  });
+
+  test('rejects invalid message role', () => {
+    const path = writeYaml('agent-bad-role.yaml', `  endpoint: http://localhost:5000/v1/chat/completions
+  model: gpt-4o
+  messages:
+    - role: narrator
+      content: Once upon a time`);
+
+    assert.throws(
+      () => loadTestFile(path, {}),
+      /Invalid enum value.*narrator|role/,
+    );
+  });
+
+  test('rejects empty messages array', () => {
+    const path = writeYaml('agent-empty-msgs.yaml', `  endpoint: http://localhost:5000/v1/chat/completions
+  model: gpt-4o
+  messages: []`);
+
+    assert.throws(
+      () => loadTestFile(path, {}),
+      /at least one message/,
+    );
+  });
+});

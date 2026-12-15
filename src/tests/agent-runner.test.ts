@@ -678,3 +678,96 @@ describe('getTestDisplayInfo — agent tests', () => {
     assert.equal(test.agent!.model, 'gpt-4');
   });
 });
+
+// ---------------------------------------------------------------------------
+// runAgentTest() — multi-turn messages
+// ---------------------------------------------------------------------------
+
+describe('runAgentTest() — multi-turn messages', () => {
+  test('sends the authored messages array in order', async () => {
+    resetMock();
+    setMockResponse(makeOpenAiResponse('Tool get_weather does not exist. The weather in Tokyo is 15C.'));
+    setMockSecondResponse(makeEvaluatorResponse(makeValidEvaluatorJson()));
+
+    const test = makeAgentTest({
+      agent: {
+        endpoint: 'https://api.openai.com/v1/chat/completions',
+        model: 'gpt-4',
+        prompt: undefined,
+        messages: [
+          { role: 'user', content: 'Call the get_weather tool for Tokyo.' },
+          { role: 'assistant', content: '{"tool_call": "get_weather", "city": "Tokyo"}' },
+          { role: 'user', content: 'Error: tool not found. Recover and answer directly.' },
+        ],
+      },
+    });
+    const result = await runAgentTest(test, 'test.yaml', makeRunOpts(process.cwd()));
+
+    // Valid evaluator JSON with grade 85 >= default min_pass 80 → passed
+    assert.equal(result.status, 'passed');
+
+    const calls = getCapturedCalls();
+    assert.equal(calls.length, 2, 'should have 2 calls: agent + evaluator');
+    const body = JSON.parse(calls[0].req.body as string);
+
+    // Full conversation sent as-is, in order
+    assert.ok(Array.isArray(body.messages));
+    assert.equal(body.messages.length, 3);
+    assert.equal(body.messages[0].role, 'user');
+    assert.equal(body.messages[0].content, 'Call the get_weather tool for Tokyo.');
+    assert.equal(body.messages[1].role, 'assistant');
+    assert.equal(body.messages[1].content, '{"tool_call": "get_weather", "city": "Tokyo"}');
+    assert.equal(body.messages[2].role, 'user');
+    assert.equal(body.messages[2].content, 'Error: tool not found. Recover and answer directly.');
+  });
+
+  test('prepends system_prompt before the authored messages', async () => {
+    resetMock();
+    setMockResponse(makeOpenAiResponse('Recovered.'));
+    setMockSecondResponse(makeEvaluatorResponse(makeValidEvaluatorJson()));
+
+    const test = makeAgentTest({
+      agent: {
+        endpoint: 'https://api.openai.com/v1/chat/completions',
+        model: 'gpt-4',
+        prompt: undefined,
+        parameters: { system_prompt: 'You are a tool-use recovery expert.' },
+        messages: [
+          { role: 'user', content: 'Call the get_weather tool for Tokyo.' },
+          { role: 'user', content: 'Error: tool not found. Recover and answer directly.' },
+        ],
+      },
+    });
+    const result = await runAgentTest(test, 'test.yaml', makeRunOpts(process.cwd()));
+
+    assert.equal(result.status, 'passed');
+
+    const calls = getCapturedCalls();
+    const body = JSON.parse(calls[0].req.body as string);
+
+    // System message prepended, then authored messages in order
+    assert.equal(body.messages.length, 3);
+    assert.equal(body.messages[0].role, 'system');
+    assert.equal(body.messages[0].content, 'You are a tool-use recovery expert.');
+    assert.equal(body.messages[1].role, 'user');
+    assert.equal(body.messages[2].role, 'user');
+  });
+
+  test('fails with a clear error when neither prompt nor messages is set', async () => {
+    resetMock();
+
+    const test = makeAgentTest({
+      agent: { endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4', prompt: undefined },
+    });
+    const result = await runAgentTest(test, 'test.yaml', makeRunOpts(process.cwd()));
+
+    assert.equal(result.status, 'failed');
+    assert.ok(
+      result.error!.includes('requires agent.prompt or agent.messages'),
+      `expected prompt/messages guard error, got: ${result.error}`,
+    );
+
+    // No HTTP call should have been made
+    assert.equal(getCapturedCalls().length, 0);
+  });
+});

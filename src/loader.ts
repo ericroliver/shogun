@@ -322,7 +322,12 @@ const SqlTestConfigSchema = z.object({
 const AgentTestConfigSchema = z.object({
   endpoint: z.string().min(1, 'agent.endpoint is required'),
   model: z.string().min(1, 'agent.model is required'),
-  prompt: z.string().min(1, 'agent.prompt is required'),
+  prompt: z.string().min(1).optional(),
+  // Multi-turn conversation — sent as-is (system_prompt still prepends)
+  messages: z.array(z.object({
+    role: z.enum(['system', 'user', 'assistant', 'tool']),
+    content: z.string().min(1, 'agent.messages[].content is required'),
+  })).min(1, 'agent.messages must contain at least one message').optional(),
   temperature: z.number().optional(),
   max_tokens: z.number().optional(),
   api_key: z.string().optional(),
@@ -330,7 +335,13 @@ const AgentTestConfigSchema = z.object({
     system_prompt: z.string().optional(),
     context_files: z.array(z.string()).optional(),
   }).optional(),
-}).optional();
+}).refine(
+  (data) => Boolean(data.prompt) !== Boolean(data.messages),
+  { message: 'agent: exactly one of prompt or messages is required — prompt for single-turn, messages for multi-turn' },
+).refine(
+  (data) => !data.messages || !(data.parameters?.context_files?.length),
+  { message: 'agent.parameters.context_files is not supported with agent.messages — inline context in message content instead' },
+).optional();
 
 const AgentExpectedSchema = z.object({
   description: z.string().optional(),

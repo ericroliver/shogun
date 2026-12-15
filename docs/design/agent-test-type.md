@@ -13,12 +13,47 @@ A new test type (`type: agent`) alongside the existing `http` and `sql` types. I
 
 ### Flow
 
-1. **Test definition** specifies: prompt, parameters, target model, expected result
-2. **Execution** sends the prompt to an agent endpoint and captures the response
+1. **Test definition** specifies: prompt (single-turn) or messages (multi-turn), parameters, target model, expected result
+2. **Execution** sends the conversation to an agent endpoint and captures the response
 3. **Evaluation** hands the expected + actual response to an evaluator agent, which returns a grade and reasoning
 4. **Result** is not just pass/fail — it includes a **grade** (e.g., 80%, 90%) and evaluator reasoning
 
 This is fundamentally different from shogun's current assertion model (status code → jq shape → snapshot diff). Those are deterministic; this is probabilistic.
+
+### Multi-turn conversations (`agent.messages`) — DECIDED (2026-12-15)
+
+Single-turn is the common case and stays the default via `agent.prompt`. For
+conversations — e.g. tool-call error recovery, where turn 2 feeds an error back
+to the agent — use `agent.messages` instead:
+
+```yaml
+agent:
+  endpoint: ${CANDIDATE_ENDPOINT}/v1/chat/completions
+  model: enigma/default
+  messages:
+    - role: user
+      content: "Call the get_weather tool for Tokyo."
+    - role: assistant
+      content: '{"tool_call": "get_weather", "city": "Tokyo"}'
+    - role: user
+      content: "Error: tool not found. Recover and answer directly."
+```
+
+Rules (fail-closed, like the rest of the agent contract):
+
+- **Exactly one of `prompt` or `messages`** — both is ambiguous, neither is
+  incomplete; the loader rejects both cases.
+- **`messages` is sent as-is, in order** — roles are `system` | `user` |
+  `assistant` | `tool`, content is a required non-empty string.
+- **`parameters.system_prompt` still prepends a system message** (single source
+  of truth for the system role).
+- **`parameters.context_files` is rejected alongside `messages`** — inline
+  context in message content instead. (Context-file appending only has an
+  obvious target on the single-turn prompt.)
+- **The response is evaluated exactly as single-turn**: the final
+  `choices[0].message.content` is the agent output; history shapes the request
+  only. `${VAR}` interpolation works in message content via the normal
+  YAML-level env interpolation.
 
 ---
 
