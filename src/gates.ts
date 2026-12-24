@@ -687,7 +687,10 @@ function printGateLine(outcome: GateOutcome, gate: PlannedGate, opts: GatePhaseO
   if (opts.quiet) return;
 
   const name = outcome.name.padEnd(20).slice(0, 20);
-  const target = (outcome.detail ?? gateTarget(gate, opts)).padEnd(30).slice(0, 30);
+  // NO truncation on the detail line — a 30-char column sliced status digits
+  // off real URLs ("→ 200" rendered as "→ 2", an outright lie). Long targets
+  // push the duration right; nothing is ever hidden.
+  const target = outcome.detail ?? gateTarget(gate, opts);
   const dur = `(${(outcome.durationMs / 1000).toFixed(1)}s)`;
   const kindTag = `${c.dim}[${gate.kind}]${c.reset}`;
 

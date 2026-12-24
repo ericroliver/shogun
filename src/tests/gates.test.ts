@@ -649,6 +649,10 @@ describe('runTests — gates end-to-end', () => {
     assert.equal(summary.gateHalt?.gate, 'spark');
     assert.equal(mapExitCode(summary), 2);
     assert.equal(summary.total, 0);
+    // Gates-only never intended to run tests — nothing "would have run",
+    // so there is no blocked accounting (zero test results, period).
+    assert.equal(summary.results.length, 0);
+    assert.equal(summary.blocked, 0);
   });
 
   test('--skip-gates selective: named gate skipped loudly, run proceeds', async () => {

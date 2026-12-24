@@ -227,9 +227,14 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
     // Zero tests execute. Every would-have-run test (same collection/tag
     // filtering as the run loop) is recorded as blocked — uniform shape for
     // downstream consumers, but ZERO per-test .log files are written.
-    const blocked = buildBlockedResults(collectionNames, opts, env, config, cwd, gatePhase.halt.gate);
-    for (const { result, collection } of blocked) {
-      logger.recordTest(result, collection);
+    // EXCEPTION: --gates-only never intended to run tests, so nothing
+    // "would have run" — no blocked accounting (design doc: gates-only
+    // finalizes with zero test results).
+    if (!opts.gatesOnly) {
+      const blocked = buildBlockedResults(collectionNames, opts, env, config, cwd, gatePhase.halt.gate);
+      for (const { result, collection } of blocked) {
+        logger.recordTest(result, collection);
+      }
     }
     const summary = logger.finalize({
       env: envName,
