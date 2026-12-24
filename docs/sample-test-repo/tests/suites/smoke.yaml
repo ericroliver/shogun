@@ -12,7 +12,37 @@ collections:
 tags:
   - smoke
 
+# Pre-flight gates: named, ordered environment preconditions evaluated BEFORE
+# any test runs (after the implicit `base-url` gate, which is always on by
+# default). A failing gate with on_fail: halt aborts the run with exit code 2
+# and records every unexecuted test as `blocked`; on_fail: warn marks the run
+# "degraded" and continues. The gates: block is additive — delete it to run
+# without declared gates.
+gates:
+  - name: api-server
+    description: Enigma API server is up
+    probe:                          # declarative reachability — OR —
+      method: GET                   # default GET
+      path: /api/system/health     # BASE_URL-relative (url: for absolute)
+      headers: { Authorization: "${AUTH_TOKEN}" }
+      expect_status: 200            # required; single value or array (any-of)
+      timeout_seconds: 5            # default 5
+    on_fail: halt                   # halt (default) | warn
+    hint: "Server down — run scripts/infra/enigma-test.sh start"
+
+  - name: agent-ready
+    description: test-agent boots to ready (proves ACP handshake end-to-end)
+    timeout_seconds: 90             # host-enforced watchdog for check scripts
+    check: |                        # stateful logic — same runtime as setup scripts
+      const s = await ctx.http.post('/api/agents/test-agent/actions/start', {}, {});
+      ctx.assert(s.status === 200 || s.status === 409, `start failed: ${s.status}`);
+      // poll-until-ready is legitimate here; self-limit below the watchdog
+    on_fail: halt
+    hint: "test-agent never reached ready — check model backend, then server logs"
+
 # Pre-suite validation: a shell command that must exit 0 before tests run.
 # Useful for environment sanity checks — e.g. verify the API is reachable.
+# Since 0.5.31-beta this is folded into the gate phase as a check gate named
+# `validate` — a non-zero exit halts the run with exit code 2.
 # Uncomment and customise for your environment:
 # validate: "curl -sf ${BASE_URL}/health || exit 1"

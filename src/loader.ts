@@ -104,6 +104,11 @@ export const ShogunConfigSchema = z.object({
       timeout: z.number().optional(),
     })).optional(),
   }).optional(),
+  // Pre-flight gates configuration
+  gates: z.object({
+    /** Suppress the implicit base-url reachability gate (default: on) */
+    implicit_base_url: z.boolean().optional(),
+  }).optional(),
   // Change Data Capture (CDC) management
   cdc: z.object({
     default: z.string().optional(),
@@ -748,12 +753,35 @@ export function collectionFromCanonicalId(canonicalId: string): string {
 // Suite loader
 // ---------------------------------------------------------------------------
 
+const GateProbeSchema = z.object({
+  method: z.string().optional(),
+  path: z.string().optional(),
+  url: z.string().optional(),
+  headers: z.record(z.string()).optional(),
+  expect_status: z.union([z.number(), z.array(z.number())]),
+  timeout_seconds: z.number().positive().optional(),
+});
+
+const GateSchema = z.object({
+  name: z.string().min(1),
+  description: z.string().optional(),
+  probe: GateProbeSchema.optional(),
+  check: z.string().optional(),
+  timeout_seconds: z.number().positive().optional(),
+  on_fail: z.enum(['halt', 'warn']).optional(),
+  hint: z.string().optional(),
+}).refine(
+  (g) => (g.probe !== undefined) !== (g.check !== undefined),
+  { message: 'gate must have exactly one of `probe` or `check`' },
+);
+
 const SuiteSchema = z.object({
   name: z.string(),
   description: z.string().optional(),
   collections: z.array(z.string()),
   tags: z.array(z.string()).optional(),
   vars: z.record(z.string()).optional(),
+  gates: z.array(GateSchema).optional(),
   validate: z.string().optional(),
 });
 

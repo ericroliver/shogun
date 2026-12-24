@@ -13,7 +13,7 @@ import type { RunSummary, TestResult, AssertionResults, ShogunRequest, ShogunRes
 
 const isTTY = process.stdout.isTTY;
 
-const c = {
+export const c = {
   reset:  isTTY ? '\x1b[0m'  : '',
   bold:   isTTY ? '\x1b[1m'  : '',
   dim:    isTTY ? '\x1b[2m'  : '',
@@ -319,6 +319,14 @@ export function printTestResult(result: TestResult, verbose = false): void {
         console.log(`    ${c.dim}↳ blocked by: ${result.failedDependency}${c.reset}`);
       }
       break;
+    case 'blocked':
+      // Blocked = a gate halted the run before this test executed. It makes
+      // no claim about the API — the gate failure is the named signal.
+      process.stdout.write(`${c.yellow}BLOCKED${c.reset} ${c.dim}(gate halt)${c.reset}\n`);
+      if (result.blockedByGate) {
+        console.log(`    ${c.dim}↳ gate: ${result.blockedByGate}${c.reset}`);
+      }
+      break;
   }
 
   // Always show script output for failed tests; gate on SHOGUN_DEBUG or verbose for passing
@@ -398,8 +406,31 @@ export function printSummary(summary: RunSummary): void {
   console.log('');
 
   const hasProblem = failed > 0 || dependencyFailed > 0;
+  const gateWarnings = summary.gates?.filter(g => g.status === 'warned') ?? [];
 
-  if (hasProblem) {
+  if (summary.gateHalt) {
+    // Gated abort: zero tests executed. Blocked says "did not run" — nothing
+    // about the API. The named gate failure is the story; CI reads exit 2.
+    console.log(
+      `  ${c.red}${c.bold}HALT: gate '${summary.gateHalt.gate}' failed${c.reset}  ` +
+      `${c.yellow}${summary.blocked ?? 0} blocked${c.reset}  ${c.dim}${total} executed${c.reset}`
+    );
+    if (summary.gateHalt.message) {
+      console.log(`    ${c.red}${summary.gateHalt.message}${c.reset}`);
+    }
+    if (summary.gateHalt.hint) {
+      console.log(`    ${c.yellow}HINT: ${summary.gateHalt.hint}${c.reset}`);
+    }
+  } else if (summary.gatesOnly) {
+    const passedGates = summary.gates?.filter(g => g.status === 'passed').length ?? 0;
+    const skippedGates = summary.gates?.filter(g => g.status === 'skipped').length ?? 0;
+    const parts = [`${c.green}${c.bold}Gates-only run${c.reset}`];
+    parts.push(`${c.green}${passedGates} gate(s) passed${c.reset}`);
+    if (skippedGates > 0) parts.push(`${c.yellow}${skippedGates} skipped${c.reset}`);
+    if (gateWarnings.length > 0) parts.push(`${c.yellow}${gateWarnings.length} warning(s)${c.reset}`);
+    parts.push(`${c.dim}0 tests executed${c.reset}`);
+    console.log(`  ${parts.join('  ')}`);
+  } else if (hasProblem) {
     // Build a concise status line: only show non-zero counts
     const parts: string[] = [];
     if (failed > 0) parts.push(`${c.red}${c.bold}✗ ${failed} failed${c.reset}`);
@@ -441,6 +472,14 @@ export function printSummary(summary: RunSummary): void {
   } else {
     console.log(`  ${c.green}${c.bold}✓ All ${passed} tests passed${c.reset}  ${c.dim}${total} total${c.reset}`);
   }
+
+  // Degraded-run marker: a warn gate failed but the run proceeded anyway.
+  // Deliberately shown on every non-halt outcome (including all-pass — a
+  // passing run with a failed soft gate is still a degraded environment).
+  if (!summary.gateHalt && gateWarnings.length > 0) {
+    const names = gateWarnings.map(g => g.name).join(', ');
+    console.log(`  ${c.yellow}⚠ ${gateWarnings.length} gate warning(s) — degraded run: ${names}${c.reset}`);
+  }
   console.log('');
 }
 
@@ -475,7 +514,9 @@ function printPrettyReport(summary: RunSummary): void {
         ? `${c.red}✗${c.reset}`
         : result.status === 'dependency_failed'
           ? `${c.yellow}⊙${c.reset}`
-          : /* needs_baseline */ `${c.yellow}○${c.reset}`;
+          : result.status === 'blocked'
+            ? `${c.yellow}⊘${c.reset}`
+            : /* needs_baseline */ `${c.yellow}○${c.reset}`;
 
     const dur = `${c.dim}${result.durationMs}ms${c.reset}`;
     console.log(`  ${icon} ${result.name} ${dur}`);
@@ -487,6 +528,8 @@ function printPrettyReport(summary: RunSummary): void {
       }
     } else if (result.status === 'dependency_failed' && result.failedDependency) {
       console.log(`      ${c.dim}↳ blocked by: ${result.failedDependency}${c.reset}`);
+    } else if (result.status === 'blocked' && result.blockedByGate) {
+      console.log(`      ${c.dim}↳ gate halt: ${result.blockedByGate} — test never executed${c.reset}`);
     }
   }
   console.log('');
@@ -494,7 +537,9 @@ function printPrettyReport(summary: RunSummary): void {
 
 function printTap(summary: RunSummary): void {
   console.log(`TAP version 14`);
-  console.log(`1..${summary.total}`);
+  // Plan counts every result line — blocked results ARE emitted (with a SKIP
+  // directive), but `summary.total` counts executed tests only.
+  console.log(`1..${summary.results.length}`);
   let i = 1;
   for (const result of summary.results) {
     const ok = result.status === 'passed';
@@ -504,6 +549,11 @@ function printTap(summary: RunSummary): void {
     if (result.status === 'dependency_failed') {
       const dep = result.failedDependency ?? 'unknown dependency';
       console.log(`not ok ${i++} - ${result.name} # SKIP blocked by failing dependency: ${dep}`);
+    } else if (result.status === 'blocked') {
+      // Blocked = a gate halted the run before this test executed. The halt
+      // itself is carried by exit code 2; TAP marks the test skipped.
+      const gate = result.blockedByGate ?? 'unknown gate';
+      console.log(`not ok ${i++} - ${result.name} # SKIP gate halt: ${gate}`);
     } else {
       console.log(`${ok ? 'ok' : 'not ok'} ${i++} - ${result.name}`);
       if (!ok && result.error) {

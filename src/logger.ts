@@ -7,7 +7,7 @@
 
 import { mkdirSync, writeFileSync, readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { RunSummary, TestResult, AssertionResults, ShogunConfig } from './types.js';
+import type { RunSummary, TestResult, AssertionResults, ShogunConfig, GateOutcome, GateHalt } from './types.js';
 
 export class RunLogger {
   private readonly runId: string;
@@ -35,6 +35,21 @@ export class RunLogger {
   get runDir(): string {
     return this._runDir;
   }
+
+  private gateOutcomes: GateOutcome[] = [];
+  private gateHalt?: GateHalt;
+  private gatesOnly = false;
+
+  /**
+   * Record pre-flight gate outcomes for this run. Called once after the gate
+   * phase completes (passed, halted, or --gates-only). Flows into run.json
+   * and run.txt.
+   */
+  recordGates(outcomes: GateOutcome[], gateHalt?: GateHalt, gatesOnly = false): void {
+    this.gateOutcomes = outcomes;
+    this.gateHalt = gateHalt;
+    this.gatesOnly = gatesOnly;
+  }
   recordTest(result: TestResult, collectionName: string): void {
     this.results.push(result);
     this.collectionNames.push(collectionName);
@@ -42,6 +57,11 @@ export class RunLogger {
     // Don't write a log file for dependency_failed — those are secondary signals,
     // not root causes.  The root-cause failing test already has its own log.
     if (result.status === 'dependency_failed') return;
+    // Blocked tests never executed — there is nothing to log per test. The
+    // halting gate's evidence log (gates/{name}.log) is the artifact. Zero
+    // per-test logs on a gated abort is the contract downstream tooling
+    // reads from run.json / run.txt.
+    if (result.status === 'blocked') return;
     // Write logs for passing tests when save_passing_logs or verbose is enabled
     if (!this.config.reporting?.save_passing_logs && !this.verbose && result.status === 'passed') {
       return;
@@ -69,6 +89,12 @@ export class RunLogger {
     const failed = this.results.filter(r => r.status === 'failed').length;
     const needsBaseline = this.results.filter(r => r.status === 'needs_baseline').length;
     const dependencyFailed = this.results.filter(r => r.status === 'dependency_failed').length;
+    // Blocked = tests that never executed because a gate halted the run.
+    // Deliberately NOT counted in `total` (total = executed tests only).
+    const blocked = this.results.filter(r => r.status === 'blocked').length;
+    // `total` counts executed tests — blocked results are in this.results
+    // for uniform downstream shape but excluded from the executed count.
+    const executedTotal = this.results.length - blocked;
 
     const summary: RunSummary = {
       runId: this.runId,
@@ -79,11 +105,15 @@ export class RunLogger {
       startedAt,
       finishedAt,
       durationMs: new Date(finishedAt).getTime() - new Date(startedAt).getTime(),
-      total: this.results.length,
+      total: executedTotal,
       passed,
       failed,
       needsBaseline,
       dependencyFailed,
+      blocked,
+      gates: this.gateOutcomes.length > 0 ? this.gateOutcomes : undefined,
+      gateHalt: this.gateHalt,
+      gatesOnly: this.gatesOnly || undefined,
       results: this.results,
     };
 
@@ -144,6 +174,38 @@ function buildRunTxt(summary: RunSummary, collectionNames: string[], runDir: str
   lines.push(`Run: ${summary.runId}  env: ${summary.env}  BASE_URL: ${summary.baseUrl ?? '(unset)'}  ${durationSec}s`);
   lines.push('');
 
+  // Pre-flight gates — evaluated before any test executed. On a gated abort
+  // this section (plus the blocked lines below) is the entire story: zero
+  // per-test logs are written, so downstream tooling reads blocked-run
+  // accounting from this file and run.json.
+  if (summary.gates?.length) {
+    lines.push('GATES:');
+    for (const gate of summary.gates) {
+      const dur = `${(gate.durationMs / 1000).toFixed(1)}s`;
+      const symbol = gate.status === 'passed' ? 'PASS' : gate.status === 'skipped' ? 'SKIP' : 'FAIL';
+      const target = gate.detail ?? '';
+      let line = `  ${symbol.padEnd(5)} ${gate.name.padEnd(20)} ${target} (${dur}) [${gate.kind}]`;
+      if (gate.status === 'warned') line += ' — continuing (on_fail: warn)';
+      lines.push(line);
+      if (gate.reason && gate.status !== 'passed' && gate.status !== 'skipped') {
+        lines.push(`        ${gate.reason}`);
+      }
+      if (gate.status === 'skipped' && gate.reason) {
+        lines.push(`        ${gate.reason}`);
+      }
+    }
+    if (summary.gateHalt) {
+      lines.push(`  HALT: gate '${summary.gateHalt.gate}' failed — ${summary.blocked ?? 0} blocked, ${summary.total} executed`);
+      if (summary.gateHalt.hint) {
+        lines.push(`  HINT: ${summary.gateHalt.hint}`);
+      }
+    }
+    if (summary.gatesOnly) {
+      lines.push(`  Gates-only run — ${summary.gates.filter(g => g.status === 'passed').length} gate(s) passed, 0 tests executed`);
+    }
+    lines.push('');
+  }
+
   // One line per test; failures get a second indented reason line
   const failures: Array<{ index: number; label: string; reason: string; logPath: string }> = [];
   let failIndex = 0;
@@ -182,6 +244,12 @@ function buildRunTxt(summary: RunSummary, collectionNames: string[], runDir: str
         lines.push(`SKIPPED        ${dur.padEnd(8)}  ${label}${dep}`);
         break;
       }
+
+      case 'blocked': {
+        const gate = result.blockedByGate ? ` (gate halt: ${result.blockedByGate})` : '';
+        lines.push(`BLOCKED        ${'—'.padEnd(8)}  ${label}${gate}`);
+        break;
+      }
     }
   }
 
@@ -207,6 +275,7 @@ function buildRunTxt(summary: RunSummary, collectionNames: string[], runDir: str
   ];
   if (summary.needsBaseline > 0) parts.push(`NeedsBaseline: ${summary.needsBaseline}`);
   if (summary.dependencyFailed > 0) parts.push(`Skipped: ${summary.dependencyFailed}`);
+  if ((summary.blocked ?? 0) > 0) parts.push(`Blocked: ${summary.blocked}`);
   parts.push(`Duration: ${durationSec}s`);
   lines.push(parts.join('  '));
   lines.push('');

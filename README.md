@@ -28,6 +28,7 @@ No HTTP client libraries. No heavy test frameworks. Just the tools you already h
 - [Suites](#suites)
   - [Suite Vars](#suite-vars)
   - [Pre-Suite Validation](#pre-suite-validation)
+- [Pre-flight Gates](#pre-flight-gates)
 - [Snapshots](#snapshots)
 - [Database Snapshot Management](#database-snapshot-management)
 - [Change Data Capture (CDC)](#change-data-capture-cdc)
@@ -692,6 +693,111 @@ validate: "node -e \"require('./scripts/check-env.js')\""
 
 The command is executed via `sh -c` with a 60-second timeout.
 
+> **Since 0.5.31-beta:** `validate:` is evaluated as a check gate named `validate` in the gate phase — a non-zero exit now halts the run with exit code `2` and `blocked` accounting (previously exit `1`, indistinguishable from "API broken"). Syntax is unchanged. See [Pre-flight Gates](#pre-flight-gates).
+
+---
+
+## Pre-flight Gates
+
+Tests assert API behavior. **Gates assert environment preconditions** — and they run before any test executes. A suite can declare named, ordered gates: a declarative reachability `probe` and/or a stateful `check` script. If a gate with `on_fail: halt` fails, the run aborts immediately with **exit code 2**, and every test that would have run is recorded as `blocked`. "Environment down" becomes a 5-second named event instead of 25 misleading reds that look like API breakage.
+
+```yaml
+# tests/suites/*.yaml — the gates: block is additive; suites without it behave exactly as before
+gates:
+  - name: api-server                      # required, kebab-case, unique per suite
+    description: Enigma API server is up
+    probe:                                # declarative reachability — OR —
+      method: GET                         # default GET
+      path: /api/system/health            # BASE_URL-relative
+      # url: ${SPARK_URL}/v1/models       # absolute URL = external resource
+      headers: { Authorization: "${AUTH_TOKEN}" }
+      expect_status: 200                  # required; single value or array (any-of)
+      timeout_seconds: 5                  # default 5
+    on_fail: halt                         # halt (default) | warn
+    hint: "Server down — run scripts/infra/enigma-test.sh start"
+
+  - name: agent-ready
+    description: test-agent boots to ready (proves ACP handshake end-to-end)
+    timeout_seconds: 90                   # host-enforced watchdog for check scripts
+    check: |                              # stateful logic — same runtime as setup scripts
+      const s = await ctx.http.post('/api/agents/test-agent/actions/start', {}, {});
+      ctx.assert(s.status === 200 || s.status === 409, `start failed: ${s.status}`);
+      // poll-until-ready is legitimate here; the script self-limits below the watchdog
+    on_fail: halt
+    hint: "test-agent never reached ready — check model backend, then server logs"
+```
+
+A gate has exactly one of `probe` or `check`. `${VAR}` interpolation applies to `path`, `url`, and `headers` — same rules as test files (`interpolateEnv`, falls back to process env, unresolved tokens left verbatim).
+
+### Gate reference
+
+| Form | Runs | Timeout | Failure classification |
+|---|---|---|---|
+| `probe` | `executeRequest` via the backend executor (curl on Unix, Invoke-RestMethod on Windows) | `timeout_seconds` → backend `--max-time` (default 5s) | transport error (`CurlTransportError`: 6=DNS, 7=connection refused, 28=timed out, 35=TLS) or HTTP status vs `expect_status` mismatch |
+| `check` | `runScript` — same transpile/execute runtime as collection `setup:`, same `ctx` (`env`, `vars`, `http`, `assert`, `log`, `scripts`) | `timeout_seconds` host-enforced watchdog (default 60s) | script assert/throw, or named watchdog trip |
+| `validate` (legacy) | existing shell path — folded into the gate phase as a check gate named `validate` | unchanged | non-zero exit code |
+
+| Field | Meaning |
+|---|---|
+| `name` | required, kebab-case, unique per suite |
+| `on_fail` | `halt` (default) or `warn` — warn failures don't stop the run; the run is marked "degraded" and the exit code is unaffected |
+| `hint` | printed on failure — tells the human what to do; there is no auto-remediation |
+| `timeout_seconds` | probe → backend `--max-time` (default 5s); check → host-enforced watchdog (default 60s) |
+| implicit `base-url` gate | `GET {BASE_URL}` — **always on by default**, transport reachability only (any HTTP response passes; only refused/DNS/TLS/no-response timeout halts). Suppress with `--skip-gates=base-url` or config `gates: { implicit_base_url: false }` |
+
+Probe `autoInjectAuth` is **off** — gates are explicit declarations; declare auth in the probe's own headers. Check scripts have **no `ctx.skip()` / `ctx.block()`** — only the gates machinery can produce `blocked`.
+
+Gates evaluate **sequentially**: implicit `base-url` gate first, then legacy `validate:` (folded in), then declared `gates:` in YAML order. The first `halt` failure short-circuits — later gates are marked `skipped`.
+
+### CLI flags
+
+```bash
+shogun run --suite smoke --gates-only        # gates only (~seconds); exit 0/2; zero tests execute
+shogun run --suite smoke --skip-gates        # skip ALL gates — loud warning
+shogun run --suite smoke --skip-gates=spark  # selective, comma-separated
+```
+
+`--gates-only` prints the gates section and finalizes the run with zero test results. Without `--suite`, it still evaluates the implicit `base-url` gate — a cheap "is the environment up" probe for any invocation. Skipping prints a loud warning naming each skipped gate; skipped gates are recorded in `summary.gates` with status `skipped`. Config-level suppression of the implicit gate:
+
+```yaml
+# shogun.config.yaml
+gates: { implicit_base_url: false }
+```
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | all gates passed and all executed tests passed |
+| `1` | test failures — `failed > 0` **or** `dependencyFailed > 0` |
+| `2` | gate halt (applies to `run` and `snapshot`) |
+
+On a halt, zero tests execute; every test that *would have* run (after the same collection/tag filtering) is recorded in `summary.results` as `blocked`. `summary.blocked` counts them; `total` counts executed tests only. **No per-test `.log` files are written for blocked tests** — accounting lives in `run.json` / `run.txt` (same precedent as `dependency_failed`).
+
+### What changed in this release (0.5.31-beta)
+
+Three **deliberate non-additive changes** (changelog'd):
+
+1. **Implicit `base-url` gate on by default** — a dead server now means exit `2` + `blocked`, not N misleading reds. Escape hatches ship in the same release (`--skip-gates=base-url`, `--skip-gates`, `gates: { implicit_base_url: false }`).
+2. **Legacy suite `validate:` failures now exit `2`** with gate accounting — previously exit `1`, indistinguishable from "API broken".
+3. **`dependency_failed`-only runs now exit `1`** — was `0` (a bug: "reporter says problem, exit code says green").
+
+Everything else: a suite without `gates:` and without `validate:` behaves exactly as before.
+
+### Sample output
+
+Pretty output, live as gates evaluate (json/tap consumers get gates via `run.json` — stdout stays parseable):
+
+```text
+── Pre-flight gates ──────────────────────────────────────
+✓ api-server          GET /api/system/health        200      (0.2s)
+✗ model-server-spark  GET http://spark:8000/v1/...   refused  (5.0s)
+  HINT: spark is down — restore before testing
+── HALT: gate 'model-server-spark' failed — 798 blocked, 0 executed
+```
+
+Each evaluated gate also writes an evidence log to `runs/{runId}/gates/{gate-name}.log` (probe: request line + redacted headers + response or transport classification; check: script source + `ctx.log` output; `validate`: command + exit code + redacted stderr; watchdog: the named trip message) — all through the existing `redact.ts` pipeline, so `${AUTH_TOKEN}` headers never land in `runs/` unredacted.
+
 ---
 
 ## Snapshots
@@ -1015,7 +1121,7 @@ shogun run --no-snapshot            # Skip collection-level snapshot restore
 shogun run --snapshot-provider <name>  # Override default snapshot provider
 ```
 
-**Exit codes:** `0` = all tests passed. `1` = one or more failures (suitable for CI gate).
+**Exit codes:** `0` = all tests passed. `1` = one or more failures (suitable for CI gate). `2` = pre-flight gate halt (see [Pre-flight Gates](#pre-flight-gates)).
 
 ### snapshot
 

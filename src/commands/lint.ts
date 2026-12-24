@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import * as yaml from 'js-yaml';
 import {
   loadConfig, loadTestFile, loadCollection, loadSetupFixture,
-  buildDependencyOrder, resolveTestRef,
+  buildDependencyOrder, resolveTestRef, loadSuite,
 } from '../loader.js';
 import { transpileInlineScript } from '../scripter.js';
 
@@ -471,6 +471,14 @@ export async function lint(args: LintArgs): Promise<number> {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 6: Suites & pre-flight gates — schema, names, probe shape,
+  // env-var refs, check-script compilation. A gate that fails lint would
+  // fail (or mislead) at run time; catch it before any HTTP is spent.
+  // -------------------------------------------------------------------------
+
+  errorCount += await lintSuites(config, cwd);
+
   console.log('');
 
   if (errorCount > 0) {
@@ -480,6 +488,122 @@ export async function lint(args: LintArgs): Promise<number> {
 
   console.log(`All checks passed.`);
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Suite & gate linting
+// ---------------------------------------------------------------------------
+
+/**
+ * Lint every suite file: loadSuite enforces the schema (including the
+ * probe/check exclusivity refine); gate-level checks cover names, probe
+ * shape, ${VAR} references, and check-script compilation.
+ */
+async function lintSuites(config: ReturnType<typeof loadConfig>, cwd: string): Promise<number> {
+  const suitesDir = join(cwd, config.paths?.tests ?? 'tests', 'suites');
+  if (!existsSync(suitesDir)) return 0;
+
+  const suiteFiles = readdirSync(suitesDir)
+    .filter(f => f.endsWith('.yaml') || f.endsWith('.yml'))
+    .sort();
+  if (suiteFiles.length === 0) return 0;
+
+  console.log('Suites & gates:');
+  let errors = 0;
+
+  // Known env keys across ALL env files + process env — ${VAR} refs are
+  // resolved at run time against the active env; a ref found in no env file
+  // is a warning (runtime env may provide it), never a hard error.
+  const envKeys = collectEnvKeys(config, cwd);
+
+  for (const file of suiteFiles) {
+    const suiteName = file.replace(/\.ya?ml$/, '');
+    try {
+      const suite = loadSuite(suiteName, config, cwd);
+      console.log(`  ✓ ${file}`);
+
+      if (!suite.gates?.length) continue;
+
+      const seenNames = new Set<string>();
+      for (const gate of suite.gates) {
+        const label = `${file} → gate '${gate.name}'`;
+
+        // Names: kebab-case, unique, file-safe (they name evidence logs)
+        if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(gate.name)) {
+          errors++;
+          console.error(`  ✗ ${label}: name must be kebab-case (lowercase, hyphen-separated) — it names the evidence log`);
+          continue;
+        }
+        if (seenNames.has(gate.name)) {
+          errors++;
+          console.error(`  ✗ ${label}: duplicate gate name in suite`);
+          continue;
+        }
+        seenNames.add(gate.name);
+
+        if (gate.probe) {
+          // Exactly one of path / url
+          const targetCount = (gate.probe.path ? 1 : 0) + (gate.probe.url ? 1 : 0);
+          if (targetCount !== 1) {
+            errors++;
+            console.error(`  ✗ ${label}: probe must have exactly one of \`path\` (BASE_URL-relative) or \`url\` (absolute)`);
+          }
+          // ${VAR} references — warn when no env file defines them
+          const refs = collectEnvRefs(
+            gate.probe.path ?? gate.probe.url ?? '',
+            ...Object.values(gate.probe.headers ?? {}),
+          );
+          for (const ref of refs) {
+            if (!envKeys.has(ref)) {
+              console.warn(`  ⚠ ${label}: \${${ref}} is not defined in any env file (may come from runtime env)`);
+            }
+          }
+        }
+
+        if (gate.check) {
+          // Check scripts must compile — same rule as inline test scripts
+          const transpiled = await transpileInlineScript(gate.check);
+          if (!transpiled.ok) {
+            errors++;
+            console.error(`  ✗ ${label}: check script fails to transpile — will fail at runtime:`);
+            console.error(`    ${transpiled.error}`);
+          }
+        }
+      }
+    } catch (err) {
+      errors++;
+      console.error(`  ✗ ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return errors;
+}
+
+/** Collect all ${VAR} tokens from a set of strings. */
+function collectEnvRefs(...texts: string[]): string[] {
+  const refs = new Set<string>();
+  for (const text of texts) {
+    for (const match of text.matchAll(/\$\{([A-Z0-9_]+)\}/g)) {
+      refs.add(match[1]);
+    }
+  }
+  return [...refs];
+}
+
+/** Collect every key defined in any env file, plus process env. */
+function collectEnvKeys(config: ReturnType<typeof loadConfig>, cwd: string): Set<string> {
+  const keys = new Set<string>(Object.keys(process.env));
+  const envsDir = join(cwd, config.paths?.envs ?? 'envs');
+  if (!existsSync(envsDir)) return keys;
+  for (const file of readdirSync(envsDir)) {
+    if (!file.endsWith('.env')) continue;
+    const content = readFileSync(join(envsDir, file), 'utf8');
+    for (const line of content.split('\n')) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=/);
+      if (m) keys.add(m[1]);
+    }
+  }
+  return keys;
 }
 
 // ---------------------------------------------------------------------------

@@ -90,6 +90,10 @@ export function joinRunResultsToTests(
     const key = `${test.collection}/${test.name}`;
     const result = resultMap.get(key);
     if (!result) continue;
+    // Blocked tests never executed (a gate halted the run) — they contribute
+    // no coverage signal. `status: 'blocked'` is excluded from the narrow
+    // local union on purpose.
+    if (result.status === 'blocked') continue;
     test.runResult = {
       httpStatus: result.httpStatus ?? 0,
       durationMs: result.durationMs,

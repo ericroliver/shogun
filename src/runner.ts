@@ -11,7 +11,6 @@
 
 import { join, relative, resolve } from 'node:path';
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
-import { execSync } from 'node:child_process';
 import {
   loadConfig, loadEnv, loadTestFile, loadCollection, discoverCollections,
   loadSuite, loadSetupFixture, buildDependencyOrder, resolveTestRef,
@@ -33,7 +32,7 @@ import {
 import type {
   ShogunRequest, ShogunResponse, TestResult, TestTimings, EnvVars,
   RunSummary, ShogunConfig, SessionState, SuiteDefinition,
-  TestDefinition, SqlConnectionConfig, SqlScriptContext,
+  TestDefinition, SqlConnectionConfig, SqlScriptContext, GateOutcome,
   AgentTestConfig, AgentExpectedDef, AgentEvaluateConfig, EvaluatorResponse,
   EvaluationAssertionResult,
   CollectionSnapshotConfig, CollectionDefinition,
@@ -43,6 +42,15 @@ import { resolveEvaluationConfig } from './loader.js';
 import { getSnapshotProvider, isSnapshotConfigured } from './snapshots/registry.js';
 import { redactUrl } from './redact.js';
 import { extractBodyFieldNames } from './body-utils.js';
+import {
+  buildGatePlan, runGatePhase, printGateHalt,
+} from './gates.js';
+import type { GatePhaseOptions } from './gates.js';
+
+// Moved to gates.ts (folded into the gates machinery) — re-exported for
+// backward compatibility (src/tests/suite-validation.test.ts imports it
+// from runner.js).
+export { runSuiteValidation } from './gates.js';
 
 export interface RunOptions {
   env?: string;
@@ -65,6 +73,10 @@ export interface RunOptions {
   snapshotProvider?: string;
   /** Verbose mode: log full request/response for every test (CLI --verbose) */
   verbose?: boolean;
+  /** Run the gate phase only — no tests execute (CLI --gates-only) */
+  gatesOnly?: boolean;
+  /** Gates to skip: 'all', or gate names (CLI --skip-gates[=name1,name2]) */
+  skipGates?: 'all' | string[];
 }
 
 export async function runTests(opts: RunOptions): Promise<RunSummary> {
@@ -133,6 +145,32 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
   // -------------------------------------------------------------------------
 
   if (opts.file) {
+    // Pre-flight gates for single-file runs: the implicit base-url gate only
+    // (no suite context). A halting gate marks this one test blocked.
+    const gateOpts = buildGatePhaseOptions(opts, { env, vars, baseUrl, config, scriptsDir, logger });
+    const gatePlan = buildGatePlan(gateOpts);
+    const gatePhase = await runGatePhase(gatePlan, gateOpts);
+    logger.recordGates(gatePhase.outcomes, gatePhase.halt, opts.gatesOnly);
+
+    if (gatePhase.halt) {
+      const blockedFile = blockedResultForFile(opts.file, env, gatePhase.halt.gate);
+      if (blockedFile) {
+        logger.recordTest(blockedFile, 'file');
+      }
+      const summary = logger.finalize({ env: envName, baseUrl, startedAt });
+      if (!gateOpts.quiet) {
+        printGateHalt(gatePhase.halt, summary.blocked ?? 0, summary.total);
+      }
+      printSummary(summary);
+      return summary;
+    }
+
+    if (opts.gatesOnly) {
+      const summary = logger.finalize({ env: envName, baseUrl, startedAt });
+      printSummary(summary);
+      return summary;
+    }
+
     const result = await runSingleFile(opts.file, sharedOpts);
     logger.recordTest(result, 'file');
     if (result.sqlExecSummary) {
@@ -148,9 +186,10 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
   // -------------------------------------------------------------------------
 
   let collectionNames: string[] = [];
+  let suite: SuiteDefinition | undefined;
 
   if (opts.suite) {
-    const suite: SuiteDefinition = loadSuite(opts.suite, config, cwd);
+    suite = loadSuite(opts.suite, config, cwd);
     collectionNames = suite.collections;
     if (!opts.tags?.length && suite.tags?.length) {
       opts.tags = suite.tags;
@@ -159,23 +198,68 @@ export async function runTests(opts: RunOptions): Promise<RunSummary> {
     if (suite.vars) {
       Object.assign(vars, suite.vars);
     }
-
-    // Pre-suite validation — abort if the script exits non-zero
-    if (suite.validate) {
-      const validateResult = runSuiteValidation(suite.validate, env, suite.name);
-      if (!validateResult.ok) {
-        throw new Error(
-          `Pre-suite validation failed for suite "${suite.name}":\n` +
-          `  Command: ${suite.validate}\n` +
-          `  Exit code: ${validateResult.exitCode}\n` +
-          `  stderr: ${validateResult.stderr}`
-        );
-      }
-    }
+    // NOTE: suite.validate no longer throws here. It is folded into the
+    // pre-flight gates phase below — a non-zero exit halts the run with
+    // gate accounting (exit 2, named failure, evidence log) instead of a
+    // thrown error (exit 1, indistinguishable from an API failure).
   } else if (opts.collection) {
     collectionNames = Array.isArray(opts.collection) ? opts.collection : [opts.collection];
   } else {
     collectionNames = discoverCollections(config, cwd);
+  }
+
+  // -------------------------------------------------------------------------
+  // Pre-flight gates — named, ordered environment preconditions, evaluated
+  // before any test executes. A halting gate aborts the run with every
+  // would-have-run test marked `blocked` (a status only this machinery
+  // produces). Contract: docs/design/gates-design.md.
+  // -------------------------------------------------------------------------
+
+  const gateOpts = buildGatePhaseOptions(opts, { env, vars, baseUrl, config, scriptsDir, logger }, suite);
+  const gatePlan = buildGatePlan(gateOpts);
+  const gatePhase = gatePlan.length > 0
+    ? await runGatePhase(gatePlan, gateOpts)
+    : { outcomes: [] as GateOutcome[], halted: false, halt: undefined };
+
+  logger.recordGates(gatePhase.outcomes, gatePhase.halt, opts.gatesOnly);
+
+  if (gatePhase.halt) {
+    // Zero tests execute. Every would-have-run test (same collection/tag
+    // filtering as the run loop) is recorded as blocked — uniform shape for
+    // downstream consumers, but ZERO per-test .log files are written.
+    const blocked = buildBlockedResults(collectionNames, opts, env, config, cwd, gatePhase.halt.gate);
+    for (const { result, collection } of blocked) {
+      logger.recordTest(result, collection);
+    }
+    const summary = logger.finalize({
+      env: envName,
+      baseUrl,
+      collection: opts.collection,
+      suite: opts.suite,
+      startedAt,
+    });
+    if (!gateOpts.quiet) {
+      printGateHalt(gatePhase.halt, summary.blocked ?? 0, summary.total);
+    }
+    printSummary(summary);
+    // Gated abort: no tests ran — a halted run must not wipe or rewrite the
+    // _failures_ collection (same exemption reasoning as single-file runs).
+    return summary;
+  }
+
+  if (opts.gatesOnly) {
+    // Gates evaluated, zero tests executed. A cheap "is the environment
+    // healthy?" probe that never spends a test run.
+    const summary = logger.finalize({
+      env: envName,
+      baseUrl,
+      collection: opts.collection,
+      suite: opts.suite,
+      startedAt,
+    });
+    printSummary(summary);
+    // Gates-only: zero tests ran — do NOT rewrite the _failures_ collection.
+    return summary;
   }
 
   // -------------------------------------------------------------------------
@@ -358,42 +442,6 @@ interface SharedRunOpts {
   verbose?: boolean;
   /** Collection name for --file mode baseline paths (from CLI --collection) */
   collectionName?: string;
-}
-
-// ---------------------------------------------------------------------------
-// Pre-suite validation
-// ---------------------------------------------------------------------------
-
-/**
- * Runs the suite-level validation script (shell command) and returns the
- * result.  Environment variables from the loaded .env file are injected
- * into the child process environment.
- *
- * @returns ok=true when the script exits 0, ok=false otherwise.
- */
-export function runSuiteValidation(
-  command: string,
-  env: EnvVars,
-  suiteName: string,
-): { ok: boolean; exitCode: number; stderr: string } {
-  console.log(`[shogun] Running pre-suite validation for "${suiteName}"…`);
-  try {
-    execSync(command, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...env },
-      timeout: 60_000,
-    });
-    console.log(`[shogun] Pre-suite validation passed.`);
-    return { ok: true, exitCode: 0, stderr: '' };
-  } catch (err: any) {
-    const stderr = err.stderr?.toString() ?? '';
-    const stdout = err.stdout?.toString() ?? '';
-    const exitCode = err.status ?? 1;
-    if (stdout.trim()) {
-      console.error(`[shogun] Validation stdout:\n${stdout}`);
-    }
-    return { ok: false, exitCode, stderr };
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1799,6 +1847,129 @@ export function applyVarMutations(vars: Record<string, unknown>, varMutations?: 
   for (const [key, value] of Object.entries(varMutations)) {
     vars[key] = value;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-flight gates — helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Assemble the gate-phase options from run state. `config.gates`
+ * suppression and the CLI --skip-gates filter are resolved here so the
+ * gates module stays policy-free.
+ */
+function buildGatePhaseOptions(
+  opts: RunOptions,
+  ctx: {
+    env: EnvVars;
+    vars: Record<string, unknown>;
+    baseUrl: string;
+    config: ShogunConfig;
+    scriptsDir: string;
+    logger: RunLogger;
+  },
+  suite?: SuiteDefinition,
+): GatePhaseOptions {
+  return {
+    env: ctx.env,
+    vars: ctx.vars,
+    baseUrl: ctx.baseUrl,
+    scriptsDir: ctx.scriptsDir,
+    defaultContentType: ctx.config.defaults?.content_type,
+    gatesDir: join(ctx.logger.runDir, 'gates'),
+    // json/tap consumers get gates via run.json — stdout stays parseable.
+    quiet: opts.format === 'json' || opts.format === 'tap',
+    skipGates: opts.skipGates ?? [],
+    implicitBaseUrlGate: ctx.config.gates?.implicit_base_url !== false,
+    suiteGates: suite?.gates,
+    validateCommand: suite?.validate,
+  };
+}
+
+/**
+ * Blocked result for a single-file run halted by a gate. Returns null when
+ * the file cannot even be loaded — the run would have failed at load anyway;
+ * the gate halt is the reported story.
+ */
+function blockedResultForFile(file: string, env: EnvVars, gate: string): TestResult | null {
+  try {
+    const test = loadTestFile(file, env);
+    return {
+      name: test.name,
+      file,
+      status: 'blocked',
+      durationMs: 0,
+      assertions: {},
+      error: `Gate '${gate}' halted the run before any test executed`,
+      blockedByGate: gate,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build `blocked` TestResults for every test that WOULD have run when a gate
+ * halts the run — the same collection-level and test-level tag filtering as
+ * the run loop, so blocked counts match what the run would have executed.
+ *
+ * Exported for unit testing. `blocked` is produced only by the gates
+ * machinery (this function) — never by scripts, config, or tests.
+ */
+export function buildBlockedResults(
+  collectionNames: string[],
+  opts: RunOptions,
+  env: EnvVars,
+  config: ShogunConfig,
+  cwd: string,
+  haltGate: string,
+): Array<{ result: TestResult; collection: string }> {
+  const blocked: Array<{ result: TestResult; collection: string }> = [];
+  const errorMessage = `Gate '${haltGate}' halted the run before any test executed`;
+
+  for (const collectionName of collectionNames) {
+    let loaded;
+    try {
+      loaded = loadCollection(collectionName, config, cwd);
+    } catch {
+      // A collection that cannot even load would have failed the run
+      // anyway; the gate halt is the reported story. Skip its accounting.
+      continue;
+    }
+
+    // Collection-level tag filter — same semantics as the run loop
+    // (non-suite runs only).
+    if (!opts.suite && opts.tags?.length && !opts.tags.some(t => loaded.definition.tags?.includes(t))) {
+      continue;
+    }
+
+    for (const file of loaded.testFiles) {
+      let test: TestDefinition;
+      try {
+        test = loadTestFile(file, env);
+      } catch {
+        continue;
+      }
+      // Test-level tag filter — same semantics as the run loop.
+      if (opts.tags?.length && !opts.tags.some(t => test.tags?.includes(t))) {
+        continue;
+      }
+      blocked.push({
+        collection: collectionName,
+        result: {
+          name: test.name,
+          file,
+          status: 'blocked',
+          durationMs: 0,
+          assertions: {},
+          error: errorMessage,
+          blockedByGate: haltGate,
+        },
+      });
+    }
+  }
+
+  return blocked;
 }
 
 export function makeDummyRequest(baseUrl: string): ShogunRequest {

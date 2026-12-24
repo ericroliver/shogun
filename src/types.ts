@@ -341,6 +341,81 @@ export interface CollectionDefinition {
 }
 
 // ---------------------------------------------------------------------------
+// Pre-flight Gates (suite-level environment preconditions)
+// ---------------------------------------------------------------------------
+
+/**
+ * Declarative reachability probe — no script needed for the common case.
+ * `path` is BASE_URL-relative; `url` is absolute (external resource).
+ * Exactly one of `path` / `url` is required.
+ */
+export interface GateProbe {
+  /** HTTP method — default GET */
+  method?: string;
+  /** BASE_URL-relative path (interpolated against env) */
+  path?: string;
+  /** Absolute URL — external resource (interpolated against env) */
+  url?: string;
+  /** Extra headers (interpolated against env). autoInjectAuth is OFF for probes. */
+  headers?: Record<string, string>;
+  /** Acceptable response status code(s). Required — any-of semantics for arrays. */
+  expect_status: number | number[];
+  /** curl --max-time — default 5 */
+  timeout_seconds?: number;
+}
+
+/**
+ * A named, ordered environment precondition evaluated before any test runs.
+ * Exactly one of `probe` / `check` is required.
+ */
+export interface GateDefinition {
+  /** Unique per suite, kebab-case, file-safe (used in evidence log names) */
+  name: string;
+  description?: string;
+  /** Declarative reachability check */
+  probe?: GateProbe;
+  /**
+   * Stateful logic in the same TS runtime as pre:/post:/setup: scripts.
+   * ctx: env, vars, http, assert, log, scripts. Poll-until-ready is the norm.
+   * Host-enforced timeout via the gate's timeout_seconds (default 60).
+   */
+  check?: string;
+  /** Watchdog bound for check scripts — default 60s. Not a probe retry bound. */
+  timeout_seconds?: number;
+  /** halt (default): abort the run. warn: mark the report, run anyway. */
+  on_fail?: 'halt' | 'warn';
+  /** Operator guidance shown on failure — shogun never auto-remediates */
+  hint?: string;
+}
+
+export type GateKind = 'implicit' | 'probe' | 'check' | 'validate';
+
+export type GateOutcomeStatus = 'passed' | 'failed' | 'warned' | 'skipped';
+
+/** Result of evaluating one gate. Recorded in RunSummary.gates and run.json. */
+export interface GateOutcome {
+  name: string;
+  kind: GateKind;
+  status: GateOutcomeStatus;
+  onFail: 'halt' | 'warn';
+  durationMs: number;
+  /** Short result line, e.g. "GET /api/system/health → 200" */
+  detail?: string;
+  /** Failure classification — e.g. "connection refused", "exceeded timeout_seconds: 90 — watchdog tripped" */
+  reason?: string;
+  hint?: string;
+  /** Evidence log path (runs/{id}/gates/{name}.log) for evaluated gates */
+  evidencePath?: string;
+}
+
+/** Set on RunSummary when a halt gate stopped the run. */
+export interface GateHalt {
+  gate: string;
+  message: string;
+  hint?: string;
+}
+
+// ---------------------------------------------------------------------------
 // Suite Definition (parsed from tests/suites/*.yaml)
 // ---------------------------------------------------------------------------
 
@@ -356,15 +431,24 @@ export interface SuiteDefinition {
    */
   vars?: Record<string, string>;
   /**
+   * Pre-flight gates — named, ordered environment preconditions evaluated
+   * after the implicit base-url gate and before any collection work.
+   * See docs/design/gates-design.md. A halting gate aborts the run (exit 2)
+   * with all would-have-run tests marked `blocked`.
+   */
+  gates?: GateDefinition[];
+  /**
    * Pre-suite validation script — a shell command that must exit 0 for the
    * suite to proceed.  Runs after env loading and before any collection
    * setup.  Useful for environment sanity checks (e.g. verify a service is
    * reachable, a database is accessible, required tools are installed).
    *
    * The command is executed via `sh -c` (or the system shell).  Environment
-   * variables from the loaded .env file are available.  On non-zero exit
-   * the suite aborts immediately with an error message containing the
-   * script's stderr output.
+   * variables from the loaded .env file are available.
+   *
+   * LEGACY: folded into the gates machinery — a non-zero exit halts the run
+   * with gate accounting (exit 2, named failure, evidence log) instead of a
+   * thrown error (exit 1, indistinguishable from an API failure).
    */
   validate?: string;
 }
@@ -517,7 +601,14 @@ export interface AssertionResults {
 // Run log schema
 // ---------------------------------------------------------------------------
 
-export type TestResultStatus = 'passed' | 'failed' | 'needs_baseline' | 'dependency_failed';
+/**
+ * `blocked` is produced ONLY by the gates machinery when a pre-flight gate
+ * halted the run before any test executed. It says "did not run" — nothing
+ * about the API. No script API (no ctx.block()), no config knob, no test can
+ * set it. See agents.md ("No Skip — Ever" reconciliation) and
+ * docs/design/gates-design.md.
+ */
+export type TestResultStatus = 'passed' | 'failed' | 'needs_baseline' | 'dependency_failed' | 'blocked';
 
 export interface TestTimings {
   /** Wall-clock time for curl to complete, per curl's own %{time_total} */
@@ -547,6 +638,11 @@ export interface TestResult {
    * of the first dependency that failed. Enables root-cause tracing without noise.
    */
   failedDependency?: string;
+  /**
+   * When status === 'blocked': the name of the gate that halted the run
+   * before this test executed. Set by the gates machinery only.
+   */
+  blockedByGate?: string;
   /**
    * The resolved request that was (or would have been) sent to the server.
    * Only populated on failed tests — omitted on passing tests to reduce noise.
@@ -609,6 +705,17 @@ export interface RunSummary {
   failed: number;
   needsBaseline: number;
   dependencyFailed: number;
+  /**
+   * Tests that did not execute because a gate halted the run.
+   * `total` counts executed tests only — blocked is deliberately excluded.
+   */
+  blocked?: number;
+  /** Pre-flight gate outcomes, in evaluation order (undefined when no gates ran) */
+  gates?: GateOutcome[];
+  /** Present when a halt gate stopped the run before any test executed */
+  gateHalt?: GateHalt;
+  /** True when --gates-only stopped after the gate phase */
+  gatesOnly?: boolean;
   results: TestResult[];
 }
 
@@ -777,6 +884,11 @@ export interface ShogunConfig {
   connections?: Record<string, SqlConnectionConfig>;
   /** Coverage report v2 configuration. All keys optional. */
   coverage?: CoverageConfig;
+  /** Pre-flight gates configuration */
+  gates?: {
+    /** Suppress the implicit base-url reachability gate (default: on) */
+    implicit_base_url?: boolean;
+  };
   /** Global evaluation configuration for agent tests. */
   evaluation?: EvaluationConfig;
   /** Database snapshot management configuration. */

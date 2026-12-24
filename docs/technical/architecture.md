@@ -311,12 +311,21 @@ Pre/post scripts are transpiled and executed in a sandboxed Node.js context with
 
 ## 9. Execution Flow
 
+Before any test executes, the **pre-flight gate phase** runs (see [§17 Pre-flight Gates](#17-pre-flight-gates)): after config/env load and suite resolution — and before the collection loop — gates evaluate in order (implicit `base-url` gate → legacy `validate`, folded in → declared suite `gates:` in YAML order), short-circuiting at the first `halt`. A halted run emits `blocked` results for every unexecuted test (no per-test logs), writes `runs/{id}/gates/*.log` evidence, and returns a summary carrying `gateHalt` — exit code **2**.
+
 ```mermaid
 flowchart TD
     A[shogun run --env QA --collection agents] --> B[Load shogun.config.yaml]
     B --> C[Load envs/QA.env]
-    C --> D[Discover test YAML files for collection]
-    D --> E[Run _collection.yaml setup hook]
+    C --> D[Resolve suite + discover test YAML files]
+    D --> GA["Gate 1: implicit base-url — probe GET BASE_URL root"]
+    GA --> GB["Gate 2: legacy validate — folded in as a check gate"]
+    GB --> GC["Gate 3: declared suite gates — in YAML order"]
+    GC --> GH{gate halt?}
+    GH -->|yes| HB["Record unexecuted tests as blocked — no per-test logs"]
+    HB --> HC["Write runs/{id}/gates/*.log evidence"]
+    HC --> HD["Summary with gateHalt — exit 2"]
+    GH -->|no| E[Run _collection.yaml setup hook]
     E --> F{For each test}
     F --> G[Merge env overrides]
     G --> H[Run pre-script via tsx]
@@ -558,3 +567,30 @@ No HTTP libraries. No test framework. curl is the HTTP engine.
 | Parallel execution | deferred |
 | Suites | deferred |
 | CI integration / exit codes | deferred |
+
+---
+
+## 17. Pre-flight Gates
+
+> Contract: [`docs/design/gates-design.md`](../design/gates-design.md) · Implementation: `src/gates.ts`
+
+Gates are **named, ordered environment preconditions** evaluated before any test executes. Tests assert API behavior; gates assert that the environment is ready to answer. A halting gate aborts the run (exit 2) with every unexecuted test marked `blocked` — `blocked` is produced **only** by the gates machinery: no script API, no config knob, no test can set it. `dependency_failed` remains test-to-test failure accounting inside a healthy environment (exit 1).
+
+**Evaluation order** (sequential; the first `halt` short-circuits — later gates are marked `skipped`; `warn` failures do not short-circuit):
+
+1. **Implicit `base-url` gate** — `GET {BASE_URL}`, transport reachability only (any HTTP response, any status, passes; only refused / DNS / TLS / no-response timeout halts). Always on by default; suppress with `--skip-gates=base-url`, `--skip-gates`, or config `gates: { implicit_base_url: false }`.
+2. **Legacy `validate:`** — folded into the gate phase as a check gate named `validate`; syntax unchanged, only failure semantics move (halt → exit 2 with a named failure, hint line, and evidence log).
+3. **Declared `gates:`** in suite YAML order.
+
+**Forms and runtime:**
+
+- `probe` — runs through the backend executor (`executeRequest`: curl on Unix, Invoke-RestMethod on Windows), with `autoInjectAuth` **off** — auth must be declared in the probe's own headers. `timeout_seconds` maps to the backend `--max-time` (default 5s). Failure classification includes `CurlTransportError` exit codes (6=DNS, 7=connection refused, 28=timed out, 35=TLS) plus HTTP status vs `expect_status` mismatch.
+- `check` — a script that **reuses the setup-script runtime and `ctx`** (`env`, `vars` with suite vars merged, `http`, `assert`, `log`, `scripts`; dummy request — no `ctx.request`/`ctx.response` semantics, and no `ctx.skip()`/`ctx.block()`), raced against a **host-enforced watchdog** on `timeout_seconds` (default 60s). A trip fails the gate with a named message ("watchdog tripped") — never a silent kill; a tripped watchdog abandons the script promise rather than killing it, and the CLI's end-of-run `process.exit` guarantees no dangling script hangs the process.
+
+**Halted-run accounting:** zero tests execute. Every test that *would have* run (after the same collection/tag filtering the run would apply) is emitted in `summary.results` as `blocked`, with **no per-test `.log` files** (same precedent as `dependency_failed`). One evidence log per *evaluated* gate lands in `runs/{runId}/gates/{gate-name}.log` (probe: request line, redacted headers, response/truncated body or transport classification; check: script source header + `ctx.log` output + final error; `validate`: command, exit code, redacted stderr) — all through the existing `redact.ts` pipeline (`redactHeaderValue`, `redactUrl`, `redactText`), since gate headers commonly carry `Authorization: ${AUTH_TOKEN}`. `run.json` gains additive fields: `gates: GateOutcome[]`, `blocked: number`, `gateHalt: { gate, message } | null`.
+
+**Exit codes:** `0` = all gates + executed tests passed · `1` = test failures (`failed > 0` **or** `dependencyFailed > 0`) · `2` = gate halt. `run` and `snapshot` evaluate gates identically — a halt captures zero baselines (no NEEDS_BASELINE noise against dead infra).
+
+**CLI:** `--gates-only` evaluates gates and finalizes the run with zero test results (exit 0/2; without `--suite` it still evaluates the implicit `base-url` gate); `--skip-gates[=name1,name2]` skips all or named gates with a loud warning. `shogun lint` additionally validates suite `gates:` (unique kebab-case names, exactly one of `probe`/`check`, `expect_status` present, `${VAR}` resolution warnings, transpile-only script compilation, `timeout_seconds > 0`).
+
+Out of scope by design: auto-remediation, probe retries, collection-level gates (the gate evaluator is a standalone module so pre-collection gates can be added later without a rewrite).

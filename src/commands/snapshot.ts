@@ -30,6 +30,15 @@ export async function snapshot(args: SnapshotArgs): Promise<number> {
     const captured = summary.results.filter(r => r.status === 'passed' && !isAgentSkip(r)).length;
     const skipped = summary.results.filter(isAgentSkip).length;
     console.log(`\nCaptured ${captured} snapshot(s) in expected/`);
+
+    // Gates apply to snapshot runs too: a halted gate means zero baselines
+    // captured — no more NEEDS_BASELINE noise from runs against dead infra.
+    // Exit 2 keeps "environment down" machine-distinguishable from failures.
+    if (summary.gateHalt) {
+      console.log(`Gate '${summary.gateHalt.gate}' halted the run — no snapshots captured`);
+      return 2;
+    }
+
     if (skipped > 0) {
       console.log(`Skipped ${skipped} agent test(s) — no snapshot baseline`);
     }

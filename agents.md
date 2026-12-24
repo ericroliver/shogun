@@ -26,6 +26,7 @@ The core philosophy: use UNIX tools (curl, jq, diff) for HTTP execution and resp
 |------|------|
 | [`src/index.ts`](src/index.ts) | CLI entrypoint — parses args, dispatches commands |
 | [`src/runner.ts`](src/runner.ts) | Test runner loop — discovers, orders, and executes collections |
+| [`src/gates.ts`](src/gates.ts) | Pre-flight gate evaluation — probes, check scripts, watchdog, evidence logs |
 | [`src/loader.ts`](src/loader.ts) | Loads `shogun.config.yaml`, env files, test YAML, collection YAML |
 | [`src/executor.ts`](src/executor.ts) | Spawns curl via `child_process`; captures status, body, headers, duration |
 | [`src/asserter.ts`](src/asserter.ts) | Status code checks, jq shape assertions, snapshot diffs |
@@ -82,11 +83,24 @@ ctx.scripts      // shared helpers from the test repo's scripts/ dir
 ### Execution Order Per Test
 
 ```
+pre-flight gates (suite runs: implicit base-url → validate → declared gates; halt on first halt-failure)
 collection setup (once)
   └── for each test:
         pre-script → curl → jq shape checks → snapshot diff → post-script → log
 collection teardown (once, even on failure)
 ```
+
+### Pre-flight Gates
+
+Gates are **named, ordered environment preconditions** evaluated before any test executes (suite YAML `gates:` block; contract: [`docs/design/gates-design.md`](docs/design/gates-design.md)). A halting gate aborts the run with **exit 2** and every unexecuted test marked `blocked`. `--gates-only` runs just the gates; `--skip-gates[=name]` is an explicit, loudly-warned override. Gates assert *environment preconditions*; tests assert *API behavior*. Different questions, different machinery, different exit codes:
+
+| Exit | Meaning |
+|------|---------|
+| 0 | all gates passed, all executed tests passed |
+| 1 | test failures (`failed` or `dependency_failed`) |
+| 2 | gate halt — "environment down", machine-distinguishable from "API broken" |
+
+Every evaluated gate writes a redacted evidence log to `runs/{id}/gates/{name}.log`. The implicit `base-url` gate (transport reachability of BASE_URL) is on by default; suppress via `--skip-gates=base-url` or config `gates: { implicit_base_url: false }`.
 
 ### Snapshot Files
 
@@ -172,7 +186,16 @@ Each test's `pre` script applies it: `if (ctx.vars.authHeader) ctx.request.heade
 
 If a test can't run because a prerequisite failed, **that is a test failure.** Use `ctx.assert(!!value, 'reason')` to surface the dependency explicitly. The run will fail with a clear message pointing to the root cause.
 
-The only valid statuses are `passed`, `failed`, and `needs_baseline`. There is no `skipped`.
+The valid statuses are `passed`, `failed`, `needs_baseline`, `dependency_failed`, and `blocked`. There is no `skipped`, and there is **no `ctx.block()`** — `blocked` may only ever be produced by the gates machinery when a pre-flight gate halted the run before any test executed. No script API, no config knob, no test can set it. This is the load-bearing rule that keeps the No-Skip discipline intact.
+
+### No-Skip × Gates — the reconciliation
+
+The law's enemy is lazy skipping and hidden non-signal. Gates do not soften it — they complete it:
+
+- **`dependency_failed`** = test-to-test prerequisites inside a *healthy environment*. Still failure-accounted, still exit 1. Surface with `ctx.assert`, as always.
+- **`blocked`** = *environment preconditions before any test runs*. The gate failure itself is the named signal; blocked tests make no claim about the API. 25 misleading reds are *negative* signal — worse than zero. Gates protect signal quality.
+
+`blocked` tests never write per-test logs — the halting gate's evidence log is the artifact, and blocked-run accounting lives in `run.json` / `run.txt`.
 
 ---
 

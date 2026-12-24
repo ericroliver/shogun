@@ -19,6 +19,26 @@ export interface RunArgs {
   snapshotDatabase?: string;
   snapshotProvider?: string;
   verbose?: boolean;
+  /** Run the gate phase only — no tests execute (CLI --gates-only) */
+  gatesOnly?: boolean;
+  /** Gates to skip: 'all', or gate names (CLI --skip-gates[=name1,name2]) */
+  skipGates?: 'all' | string[];
+}
+
+/**
+ * Exit code contract (docs/design/gates-design.md):
+ *   0 = pass
+ *   1 = test failures (failed > 0 OR dependencyFailed > 0 — the latter is a
+ *       deliberate fix: dep-failed-only runs previously exited 0 while the
+ *       reporter called them a problem)
+ *   2 = gate halt (environment precondition failed — machine-distinguishable
+ *       from "the API is broken")
+ *
+ * Exported for unit testing.
+ */
+export function mapExitCode(summary: import('../types.js').RunSummary): number {
+  if (summary.gateHalt) return 2;
+  return summary.failed > 0 || summary.dependencyFailed > 0 ? 1 : 0;
 }
 
 export async function run(args: RunArgs): Promise<number> {
@@ -36,6 +56,8 @@ export async function run(args: RunArgs): Promise<number> {
       snapshotDatabase: args.snapshotDatabase,
       snapshotProvider: args.snapshotProvider,
       verbose: args.verbose,
+      gatesOnly: args.gatesOnly,
+      skipGates: args.skipGates,
     });
 
     // Write JSON output to file (for Playwright and other integrations)
@@ -50,7 +72,7 @@ export async function run(args: RunArgs): Promise<number> {
       printReport(summary, 'tap');
     }
 
-    return summary.failed > 0 ? 1 : 0;
+    return mapExitCode(summary);
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
