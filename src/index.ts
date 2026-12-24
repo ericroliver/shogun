@@ -66,6 +66,7 @@ Usage:
   shogun run --gates-only             Run only pre-flight gates (zero tests; exit 2 on halt)
   shogun run --skip-gates             Skip ALL pre-flight gates (loud warning)
   shogun run --skip-gates=spark       Skip specific gates (comma-separated)
+                                      Declare gates in suite YAML — see README "Pre-flight Gates" (gate halt = exit 2)
 
   shogun snapshot                     Capture/update all baselines
   shogun snapshot --suite api-testapp-1  Snapshot with suite vars (workspace etc.)
