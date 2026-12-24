@@ -201,6 +201,9 @@ export function joinRunResultsToSqlTests(
     const key = `${entry.collection}/${entry.name}`;
     const result = resultMap.get(key);
     if (!result) continue;
+    // Blocked tests never executed (a gate halted the run) — no SQL run
+    // result exists for them. Exclude rather than force-fit 'blocked'.
+    if (result.status === 'blocked') continue;
 
     const runResult: SqlTestRunResult = {
       status: result.status,

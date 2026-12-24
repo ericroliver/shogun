@@ -63,6 +63,11 @@ Usage:
   shogun run --backend powershell     Force PowerShell backend
   shogun run --verbose                Log full request/response for every test
 
+  shogun run --gates-only             Run only pre-flight gates (zero tests; exit 2 on halt)
+  shogun run --skip-gates             Skip ALL pre-flight gates (loud warning)
+  shogun run --skip-gates=spark       Skip specific gates (comma-separated)
+                                      Declare gates in suite YAML — see README "Pre-flight Gates" (gate halt = exit 2)
+
   shogun snapshot                     Capture/update all baselines
   shogun snapshot --suite api-testapp-1  Snapshot with suite vars (workspace etc.)
   shogun snapshot --file path/...     Update single test baseline
@@ -217,6 +222,10 @@ interface ParsedArgs {
   session?: string;
   // verbose: log full request/response for every test
   verbose?: boolean;
+  // gates-only: run the pre-flight gate phase, execute zero tests
+  gatesOnly?: boolean;
+  // skip-gates: 'all', or a list of gate names to skip
+  skipGates?: 'all' | string[];
   capture?: string;
   captureType?: string;
   tablesToInclude?: string[];
@@ -231,6 +240,15 @@ export function parseArgs(argv: string[]): ParsedArgs {
   const result: ParsedArgs = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
+
+    // --skip-gates=name1,name2 (embedded value form) — handled before the
+    // switch because the whole token differs from the bare '--skip-gates'.
+    if (arg.startsWith('--skip-gates=')) {
+      const names = arg.slice('--skip-gates='.length).split(',').map(s => s.trim()).filter(Boolean);
+      result.skipGates = names.length > 0 ? names : 'all';
+      continue;
+    }
+
     switch (arg) {
       case '--env':        result.env = argv[++i]; break;
       case '--collection': {
@@ -314,6 +332,25 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case '--snapshot-provider': result.snapshotProvider = argv[++i]; break;
       case '--no-snapshot':      result.noSnapshot = true; break;
       case '--verbose':          result.verbose = true; break;
+      case '--gates-only':       result.gatesOnly = true; break;
+      case '--skip-gates': {
+        // Two forms: `--skip-gates` (all) and `--skip-gates=name1,name2`
+        // (selective). The next-arg form (`--skip-gates name1,name2`) is
+        // accepted too when it doesn't look like another flag.
+        const embedded = arg.slice('--skip-gates'.length);
+        if (embedded.startsWith('=')) {
+          const names = embedded.slice(1).split(',').map(s => s.trim()).filter(Boolean);
+          result.skipGates = names.length > 0 ? names : 'all';
+        } else {
+          const next = argv[i + 1];
+          if (next && !next.startsWith('--')) {
+            result.skipGates = argv[++i]!.split(',').map(s => s.trim()).filter(Boolean);
+          } else {
+            result.skipGates = 'all';
+          }
+        }
+        break;
+      }
       case '--database': result.database = argv[++i]; break;
       case '--name':    result.snapshotName = argv[++i]; break;
       case '--if-exists': result.ifExists = true; break;
@@ -452,6 +489,8 @@ async function main() {
         snapshotDatabase: args.snapshotDatabase,
         snapshotProvider: args.snapshotProvider,
         verbose: args.verbose,
+        gatesOnly: args.gatesOnly,
+        skipGates: args.skipGates,
       });
       process.exit(exitCode);
       break;

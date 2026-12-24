@@ -224,3 +224,49 @@ describe('parseArgs() — combined flags', () => {
     assert.equal(result.format, 'json');
   });
 });
+
+// ===========================================================================
+// Pre-flight gates flags
+// ===========================================================================
+
+describe('parseArgs() — gates flags', () => {
+
+  test('--gates-only sets gatesOnly', () => {
+    const result = parseArgs(['run', '--suite', 'smoke', '--gates-only']);
+    assert.equal(result.gatesOnly, true);
+  });
+
+  test('--skip-gates alone means ALL gates', () => {
+    const result = parseArgs(['run', '--skip-gates']);
+    assert.equal(result.skipGates, 'all');
+  });
+
+  test('--skip-gates before another flag is not confused with a value', () => {
+    const result = parseArgs(['run', '--skip-gates', '--suite', 'smoke']);
+    assert.equal(result.skipGates, 'all');
+    assert.equal(result.suite, 'smoke');
+  });
+
+  test('--skip-gates=name1,name2 is selective', () => {
+    const result = parseArgs(['run', '--skip-gates=spark,base-url']);
+    assert.deepEqual(result.skipGates, ['spark', 'base-url']);
+  });
+
+  test('--skip-gates name1,name2 (next-arg form) is selective', () => {
+    const result = parseArgs(['run', '--skip-gates', 'spark,agent-ready', '--suite', 'smoke']);
+    assert.deepEqual(result.skipGates, ['spark', 'agent-ready']);
+    assert.equal(result.suite, 'smoke');
+  });
+
+  test('--skip-gates= with only commas falls back to all', () => {
+    const result = parseArgs(['run', '--skip-gates=,,']);
+    assert.equal(result.skipGates, 'all');
+  });
+
+  test('gates flags combine with suite and format', () => {
+    const result = parseArgs(['run', '--suite', 'smoke', '--gates-only', '--format', 'json', '--skip-gates=base-url']);
+    assert.equal(result.gatesOnly, true);
+    assert.deepEqual(result.skipGates, ['base-url']);
+    assert.equal(result.format, 'json');
+  });
+});
